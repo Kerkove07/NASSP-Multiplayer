@@ -4820,6 +4820,9 @@ protected:
 	friend class NumericLights;
 	friend class ExteriorLighting;
 
+	// [MP]
+	friend class Multiplayer;
+
 	friend void cbCSMVesim(int inputID, int eventType, int newValue, void *pdata);
 };
 

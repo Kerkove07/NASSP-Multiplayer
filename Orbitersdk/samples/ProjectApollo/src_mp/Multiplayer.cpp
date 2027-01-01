@@ -42,6 +42,9 @@
 #include "MPconnector.h"
 #include "Multiplayer.h"
 #include "MultiplayerPlugin.h"
+#include "MPhelpers.h"
+
+#include "flatbuffers/minireflect.h"
 
 void MPopcDllFocusChanged(OBJHANDLE hGainsFocus, OBJHANDLE hLosesFocus)
 {
@@ -97,6 +100,16 @@ VESSEL* Multiplayer::getVessel()
 
 void Multiplayer::SyncStateVector(const Multiplayer::StateVector& sv)
 {
+	// Need to resync and clear after SIVB Separation.
+	if (saturn->stage >= CSM_LEM_STAGE && !SIVBSepResync)
+	{
+		SendMJD();
+		lastStateVectors.clear();
+		stateVectors.clear();
+		SIVBSepResync = true;
+	}
+	
+	
 	OBJHANDLE hVes = oapiGetVesselByName(const_cast<char*>(sv.name.c_str()));
 
 	if (!hVes)
@@ -139,15 +152,37 @@ void Multiplayer::SyncStateVector(const Multiplayer::StateVector& sv)
 	{
 		LogClient("CLIENT LEADING: RESYNC");
 		lastStateVectors.clear();
-		SendTimeSyncReq();
+		SendMJD();
 		return;
 	}
 
 	if (dt > 0.0 && ves)
 	{		
-		// Predict where the remote vessel should be now.
+		// Get Dt between last host and current host updates
 		double targetDt = oapiGetSimTime() - sv.mjd;
 
+		// Get Current Vessel Status
+		VESSELSTATUS vs;
+		ves->GetStatus(vs);
+
+		char buf[128];
+		oapiGetObjectName(vs.rbody, buf, 128);
+		
+		std::string namestr = ves->GetName();
+		
+		// ROTATION - Interp Time
+		double t = (oapiGetSimTime() - sv.mjd) / dt;
+		t = max(0.0, min(2.0, t));
+
+		// Rotation Error
+		double angle;
+		VECTOR3 delta = MP_Helpers::ToRotVec(mul(MP_Helpers::Transpose(old.rot), sv.rot), angle);
+
+		// Set Rotation
+		ves->SetRotationMatrix(mul(old.rot, MP_Helpers::FromRotVec(delta * t)));
+		ves->SetAngularVel(old.avel + (sv.avel - old.avel) * t);
+
+		// POSITION - Predict where the remote vessel should be positioned now.
 		VECTOR3 hostAccel = (sv.vel - old.vel) / dt;
 
 		VECTOR3 targetPos =
@@ -158,25 +193,14 @@ void Multiplayer::SyncStateVector(const Multiplayer::StateVector& sv)
 		VECTOR3 targetVel =
 			sv.vel + hostAccel * targetDt;
 
-		//std::string logstr = "Target (" + sv.name + "," + sv.rbody + ") = " + to_string(targetPos.x) + ":" + to_string(targetPos.y) + " : " + to_string(targetPos.z) + to_string(sv.vel.x) + " : " + to_string(sv.vel.y) + " : " + to_string(sv.vel.z);
-		//LogClient(logstr.c_str());
 
-		VESSELSTATUS vs;
-		ves->GetStatus(vs);
-
-		char buf[128];
-		oapiGetObjectName(vs.rbody, buf, 128);
-
+		// Current position & velocity
 		VECTOR3 currentPos;
 		VECTOR3 currentVel;
 
 		ves->GetRelativePos(vs.rbody, currentPos);
 		ves->GetRelativeVel(vs.rbody, currentVel);
 
-		std::string namestr = ves->GetName();
-
-		//logstr = "Current (" + namestr + "," + buf + ") = " + to_string(currentPos.x) + ":" + to_string(currentPos.y) + " : " + to_string(currentPos.z) + ":" + to_string(currentVel.x) + " : " + to_string(currentVel.y) + " : " + to_string(currentVel.z);
-		//LogClient(logstr.c_str());
 
 		// Position error.
 		VECTOR3 posError = targetPos - currentPos;
@@ -184,27 +208,29 @@ void Multiplayer::SyncStateVector(const Multiplayer::StateVector& sv)
 
 		// Host acceleration feed-forward + PD correction
 		const double positionGain = 2.0;
-		const double velocityGain = 3.0;
+		const double velocityGain = 2.0;
 
-		// Calc acceleration
-		VECTOR3 accel =
-			hostAccel +
-			posError * positionGain +
-			velError * velocityGain;
+		// Forces Orbiter is already applying (local frame).
+		VECTOR3 F, natural = _V(0, 0, 0);
+		if (ves->GetWeightVector(F)) natural += F;
+		if (ves->GetThrustVector(F)) natural += F;
+		if (ves->GetLiftVector(F))   natural += F;
+		if (ves->GetDragVector(F))   natural += F;
 
+		// Get Global Rotation Matrix
+		MATRIX3 R;
+		ves->GetRotationMatrix(R);
 
-		/* Clamp acceleration so a bad packet can't blow things up
-		const double maxAccel = 10.0;
-		double accelMagnitude = length(accel);
-		if (accelMagnitude > maxAccel)
-		{
-			accel *= maxAccel / accelMagnitude;
-		}*/
+		// Calc natural acceleration (Existing client accel before correction)
+		VECTOR3 naturalAccel = mul(R, natural) / ves->GetMass();
+
+		// Calc acceleration (Subtract client's existing forces - this was causing overshoot)
+		VECTOR3 accel = (hostAccel - naturalAccel)
+			+ posError * positionGain
+			+ velError * velocityGain;
 
 		// AddForce takes LOCAL vessel coordinates, so rotate global -> local
 		VECTOR3 force = accel * ves->GetMass();
-		MATRIX3 R;
-		ves->GetRotationMatrix(R);            // local -> global
 		VECTOR3 localForce = tmul(R, force);  // transpose = global -> local
 
 		ves->AddForce(localForce, _V(0, 0, 0));
@@ -241,8 +267,9 @@ Multiplayer::Multiplayer()
 	ZMQData.socket_implicit = nullptr;
 	ZMQData.socket_explicit = nullptr;
 	ZMQData.status = ZeroMQStatus::DISCONNECTED;
-	ZMQData.useLAN = true;
-	recvBuffer[0] = '\0';
+	ZMQData.useLAN = false;
+
+	builder = new flatbuffers::FlatBufferBuilder(1024);
 
 	saturn = NULL;
 	lem = NULL;
@@ -256,6 +283,8 @@ Multiplayer::Multiplayer()
 
 	conn = MPConnector(this);
 	lemConn = MPConnector(this);
+
+	debugVerbose = false;
 }	
 
 Multiplayer& Multiplayer::GetInstance()
@@ -280,24 +309,34 @@ const char* Multiplayer::Host()
 
 	// Init Context
 	ZMQData.context = new zmq::context_t(1);
-	
-	// Init Implicit socket (Server Pub/Sub)
-	ZMQData.socket_implicit = new zmq::socket_t(*ZMQData.context, zmq::socket_type::pub);
-	
-	// Init Explicit socket (Client Req/Rep)
-	ZMQData.socket_explicit = new zmq::socket_t(*ZMQData.context, zmq::socket_type::rep);
-
-	// Bind sockets (LAN Only)
+		
 	if (ZMQData.useLAN)
 	{
+		// Init Implicit socket - LAN (Pub(Host) -> Sub(Client))
+		ZMQData.socket_implicit = new zmq::socket_t(*ZMQData.context, zmq::socket_type::pub);
+		// Init Explicit socket - LAN (Router(Host) <-> Dealer(Client)
+		ZMQData.socket_explicit = new zmq::socket_t(*ZMQData.context, zmq::socket_type::router);
+
+		// High Water Mark
+		ZMQData.socket_implicit->set(zmq::sockopt::sndhwm, 100);
+
+		// Bind sockets (LAN Only)
 		ZMQData.socket_implicit->bind(iAddr);
 		ZMQData.socket_explicit->bind(eAddr);
 	}
 
 	else
 	{
+		// Init Implicit socket - WAN Proxy (Pub(Host) -> XSub/XPub(Proxy) -> Sub(Client))
+		ZMQData.socket_implicit = new zmq::socket_t(*ZMQData.context, zmq::socket_type::pub);
+		// Init Explicit socket - WAN Proxy (Dealer(Host) <> Router/Router(Proxy) <-> Dealer(Client))
+		ZMQData.socket_explicit = new zmq::socket_t(*ZMQData.context, zmq::socket_type::dealer);
+		
 		sprintf(iAddr, "tcp://%s:%d", address.c_str(), port);
 		sprintf(eAddr, "tcp://%s:%d", address.c_str(), port + 2);
+
+		// High Water Mark
+		ZMQData.socket_implicit->set(zmq::sockopt::sndhwm, 30);
 
 		ZMQData.socket_implicit->connect(iAddr);
 		ZMQData.socket_explicit->connect(eAddr);
@@ -313,6 +352,8 @@ const char* Multiplayer::Host()
 	lemDskyConn.SetIsHosting(true);
 
 	mpLogFileHost = oapiOpenFile("MultiplayerHost.log", FILE_OUT);
+
+	SendChat("");
 
 	return "Hosting Session";
 }
@@ -340,12 +381,15 @@ const char* Multiplayer::Join()
 	// Init Context
 	ZMQData.context = new zmq::context_t(1);
 
-	// Init Implicit socket (Server Pub/Sub)
+	// Init Implicit socket (Pub(Host) -> Sub(Client))
 	oapiDebugString("Connecting to host...");
 	ZMQData.socket_implicit = new zmq::socket_t(*ZMQData.context, zmq::socket_type::sub);
 
-	// Init Explicit socket (Client Req/Rep)
-	ZMQData.socket_explicit = new zmq::socket_t(*ZMQData.context, zmq::socket_type::req);
+	// High Water Mark
+	ZMQData.socket_implicit->set(zmq::sockopt::rcvhwm, 30);
+
+	// Init Explicit socket (Host(Router) <-> Dealer(Client))
+	ZMQData.socket_explicit = new zmq::socket_t(*ZMQData.context, zmq::socket_type::dealer);
 
 	// Bind sockets
 	ZMQData.socket_implicit->connect(iAddr);
@@ -362,6 +406,8 @@ const char* Multiplayer::Join()
 	TimeOfSyncRequest = oapiGetSimTime() + 1.0;
 
 	mpLogFileClient = oapiOpenFile("MultiplayerClient.log", FILE_OUT);
+
+	SendChat("");
 
 	return "Joined Session";
 }
@@ -407,7 +453,7 @@ void Multiplayer::Update(double simt, double simdt, double mjd)
 
 			if (!received) break; 
 			
-			HandleASCIIMessage();
+			HandleMessage();
 		}
 
 		
@@ -471,6 +517,9 @@ void Multiplayer::Update(double simt, double simdt, double mjd)
 				crossPointers.clear();
 			}
 		}
+
+		// SEND TELEMETRY TO MCC
+		SendTelemetry();
 	}
 
 	if (isClient())
@@ -486,7 +535,7 @@ void Multiplayer::Update(double simt, double simdt, double mjd)
 
 			if (!received) break;
 			
-			HandleASCIIMessage();
+			HandleMessage();
 		}
 		while (true)
 		{
@@ -496,12 +545,14 @@ void Multiplayer::Update(double simt, double simdt, double mjd)
 				// Do something with the received message (ACK)
 			}*/
 			if (!received) break;
+
+			HandleMessage();
 		}
 
 		// TIME SYNC REQUEST
 		if (oapiGetSimTime() >= TimeOfSyncRequest)
 		{
-			SendTimeSyncReq();
+			SendMJD();
 			TimeOfSyncRequest = 1e100;
 		}
 
@@ -600,13 +651,24 @@ void Multiplayer::UpdatePost(double simt, double simdt, double mjd)
 	}*/
 }
 
-void Multiplayer::Broadcast(const char* message)
+void Multiplayer::Broadcast(uint8_t* buf, size_t size)
 {
 	if (ZMQData.status == ZeroMQStatus::HOST && ZMQData.socket_implicit != nullptr) 
 	{
-		zmq::message_t zmqMessage(message, strlen(message));
+		zmq::message_t zmqMessage(buf, size);
 		try {
 			ZMQData.socket_implicit->send(zmqMessage, zmq::send_flags::dontwait);
+
+			sentBytes += size;
+
+			flatbuffers::Verifier verifier(buf, size);
+			if (!Net::VerifyNetPacketBuffer(verifier)) {
+				LogHost("INVALID FLATBUFFER");
+				return;
+			}
+
+			if (debugVerbose)
+				LogHost(flatbuffers::FlatBufferToString(buf, Net::NetPacketTypeTable(), false).c_str());
 		}
 		catch (const zmq::error_t& e) {
 			if (e.num() != EAGAIN)
@@ -614,6 +676,7 @@ void Multiplayer::Broadcast(const char* message)
 				char buf[100];
 				sprintf(buf, "ZeroMQ send error: %s", e.what());
 				oapiDebugString(buf);
+				LogHost(buf);
 			}
 		}
 	}
@@ -633,19 +696,11 @@ bool Multiplayer::ReceiveBroadcast()
 			if (!result.has_value()) return false;
 			if (zmqMessage.size() == 0) return false;
 
-			// Overflow prevention
-			const size_t bufferSize = sizeof(recvBuffer);
-			size_t copySize = zmqMessage.size();
-			if (copySize >= bufferSize)
-			{
-				copySize = bufferSize - 1; // Leave space for null terminator
-			}
-
-			// Return Valid Message as cstring
-			memcpy(recvBuffer, zmqMessage.data(), copySize);
-			recvBuffer[copySize] = '\0'; // Ensure null termination
+			// Copy to message stack
+			messages.push_back(std::move(zmqMessage));
 			return true;
 		}
+
 		catch (const zmq::error_t& e) {
 			if (e.num() != EAGAIN)
 			{
@@ -658,488 +713,359 @@ bool Multiplayer::ReceiveBroadcast()
 	return false;
 }
 
-bool Multiplayer::SendExplicit(const char* message)
+bool Multiplayer::SendExplicit(uint8_t* buf, size_t size)
 {
 	if (ZMQData.socket_explicit != nullptr)
 	{
-		zmq::message_t zmqMessage(message, strlen(message));
+		zmq::message_t zmqMessage(buf, size);
 		try {
-			ZMQData.socket_explicit->send(zmqMessage, zmq::send_flags::dontwait);
+			if (ZMQData.status == ZeroMQStatus::HOST && ZMQData.useLAN)
+			{
+				for (const std::string client : ZMQData.clients)
+				{
+					// Routing identity frame
+					zmq::send_result_t idResult =
+						ZMQData.socket_explicit->send(
+							zmq::buffer(client),
+							zmq::send_flags::sndmore | zmq::send_flags::dontwait
+						);
+
+					if (!idResult.has_value())
+						continue;
+
+					// Message frame
+					zmq::send_result_t result =
+						ZMQData.socket_explicit->send(
+							zmqMessage,
+							zmq::send_flags::dontwait
+						);
+
+					if (result.has_value())
+						sentBytes += (size + client.size());
+				}		
+			}
+			
+			else 
+			{
+				ZMQData.socket_explicit->send(zmqMessage, zmq::send_flags::dontwait);
+				sentBytes += size;
+			}
+
+			if (ZMQData.status == ZeroMQStatus::HOST)
+			{
+				flatbuffers::Verifier verifier(buf, size);
+				if (!Net::VerifyNetPacketBuffer(verifier)) {
+					LogHost("INVALID FLATBUFFER");
+					return false;
+				}
+				//LogHost(flatbuffers::FlatBufferToString(buf, Net::NetPacketTypeTable(), false).c_str());
+			}
+			else if (ZMQData.status == ZeroMQStatus::CLIENT)
+			{
+				flatbuffers::Verifier verifier(buf, size);
+				if (!Net::VerifyNetPacketBuffer(verifier)) {
+					LogClient("INVALID FLATBUFFER");
+					return false;
+				}
+				//LogClient(flatbuffers::FlatBufferToString(buf, Net::NetPacketTypeTable(), false).c_str()); 
+			}
 		}
+
 		catch (const zmq::error_t& e) {
 			if (e.num() != EAGAIN)
 			{
 				char buf[100];
 				sprintf(buf, "ZeroMQ send error: %s", e.what());
 				oapiDebugString(buf);
+				if (ZMQData.status == ZeroMQStatus::HOST)
+					LogHost(buf);
+				else if (ZMQData.status == ZeroMQStatus::CLIENT)
+					LogClient(buf);
 			}
 		}
 	}
 
-	strcpy(lastSent, message);
 	return false;
 }
 
 bool Multiplayer::ReceiveExplicit()
 {
-	if (ZMQData.status == ZeroMQStatus::CLIENT && ZMQData.socket_explicit != nullptr)
+	if (ZMQData.socket_explicit != nullptr)
 	{
+		zmq::message_t zmqId;
 		zmq::message_t zmqMessage;
 		std::string buffer;
 
-		try {
-			// Receive published message from host
-			zmq::recv_result_t result = ZMQData.socket_explicit->recv(zmqMessage, zmq::recv_flags::dontwait);
-			
-			// Checks for valid message and non-empty message
-			if (!result.has_value()) return false;
-			if (zmqMessage.size() == 0) return false;
-			
-			// Overflow prevention
-			const size_t bufferSize = sizeof(recvBuffer);
-			size_t copySize = zmqMessage.size();
-			if (copySize >= bufferSize)
+		zmq::recv_buffer_result_t result;
+
+		try
+		{
+			// LAN Router Receive	
+			if (ZMQData.status == ZeroMQStatus::HOST && ZMQData.useLAN)
 			{
-				copySize = bufferSize - 1; // Leave space for null terminator
+				// Receive identity frame (nonblocking)
+				zmq::message_t zmqId;
+
+				zmq::recv_result_t id =
+					ZMQData.socket_explicit->recv(
+						zmqId,
+						zmq::recv_flags::dontwait
+					);
+
+				if (!id.has_value())
+					return false;
+
+				// Check for remaining frames
+				if (!ZMQData.socket_explicit->get(zmq::sockopt::rcvmore))
+					return false;
+
+				// Receive message frame.
+				// This is part of the same multipart message.
+				zmq::message_t zmqMessage;
+
+				zmq::recv_result_t result =
+					ZMQData.socket_explicit->recv(
+						zmqMessage,
+						zmq::recv_flags::none
+					);
+
+				if (!result.has_value())
+					return false;
+
+				// Extract client routing identity
+				std::string clientId(
+					static_cast<char*>(zmqId.data()),
+					zmqId.size()
+				);
+
+				// Register client if new
+				if (std::find(
+					ZMQData.clients.begin(),
+					ZMQData.clients.end(),
+					clientId
+				) == ZMQData.clients.end())
+				{
+					ZMQData.clients.push_back(clientId);
+				}
+
+				// Store received message if needed
+				if (zmqMessage.size() > 0)
+					messages.push_back(std::move(zmqMessage));
+			}
+			else
+			{
+				// Normal DEALER receive
+				zmq::recv_result_t result =
+					ZMQData.socket_explicit->recv(
+						zmqMessage,
+						zmq::recv_flags::dontwait
+					);
+
+				if (!result.has_value())
+					return false;
+
+				if (zmqMessage.size() == 0)
+					return false;
+
+				messages.push_back(std::move(zmqMessage));
 			}
 
-			// Return Valid Message as cstring
-			memcpy(recvBuffer, zmqMessage.data(), copySize);
-			recvBuffer[copySize] = '\0'; // Ensure null termination
 			return true;
 		}
-		catch (const zmq::error_t& e) {
+		catch (const zmq::error_t& e)
+		{
 			if (e.num() != EAGAIN)
 			{
 				char buf[100];
 				sprintf(buf, "ZeroMQ receive error: %s", e.what());
-				//oapiDebugString(buf);
 			}
-		}
-	}
 
-	if (ZMQData.status == ZeroMQStatus::HOST && ZMQData.socket_explicit != nullptr)
-	{
-		zmq::message_t zmqMessage;
-		std::string buffer;
-
-		try {
-			// Receive published message from host
-			zmq::recv_result_t result = ZMQData.socket_explicit->recv(zmqMessage, zmq::recv_flags::dontwait);
-			// Checks for valid message and non-empty message
-			if (!result.has_value()) return false;
-			if (zmqMessage.size() == 0) return false;
-			// Return Valid Message as cstring
-			sprintf(recvBuffer, "%.*s", static_cast<int>(zmqMessage.size()), (char*)zmqMessage.data());
-			SendExplicit("[ACK]");
-			return true;
-		}
-		catch (const zmq::error_t& e) {
-			if (e.num() != EAGAIN)
-			{
-				char buf[100];
-				sprintf(buf, "ZeroMQ receive error: %s", e.what());
-				oapiDebugString(buf);
-			}
+			return false;
 		}
 	}
 	
 	return false;
 }
 
-void Multiplayer::HandleASCIIMessage()
+void Multiplayer::HandleMessage()
 {
-	std::string input = recvBuffer;
-	
-	// Tokenize the message
-	std::vector<std::string> tokens;
-	size_t start = 0;
-	size_t end = input.find_first_of("[]");
+	if (!messages.size()) return;
 
-	while (end != std::string::npos) {
-		if (end > start) 
+	// Get message data
+	const uint8_t* buf = static_cast<const uint8_t*>(messages.front().data());
+	size_t size = messages.front().size();
+
+	// Check validity
+	flatbuffers::Verifier verifier(buf, size);
+
+	if (Net::VerifyNetPacketBuffer(verifier))
+	{
+		const Net::NetPacket* packet = Net::GetNetPacket(buf);
+
+		switch (packet->data_type())
 		{
-			tokens.push_back(input.substr(start, end - start));
+			case Net::NetData_Chat:
+				HandleChatMessage(packet->data_as_Chat());
+				break;
+			case Net::NetData_Switch:
+				HandleSwitchMessage(packet->data_as_Switch());
+				break;
+			case Net::NetData_DskyLight:
+				HandleDskyLightMessage(packet->data_as_DskyLight());
+				break;
+			case Net::NetData_DskyRegister:
+				HandleDskyRegMessage(packet->data_as_DskyRegister());
+				break;
+			case Net::NetData_MJD:
+				HandleMJDMessage(packet->data_as_MJD());
+				break;
+			case Net::NetData_ToggleSeats:
+				HandleSeatMessage(packet->data_as_ToggleSeats());
+				break;
+			case Net::NetData_FDAI:
+				HandleFdaiMessage(packet->data_as_FDAI());
+				break;
+			case Net::NetData_StateVector:
+				HandleStateVectorMessage(packet->data_as_StateVector());
+				break;
+			case Net::NetData_TimeAccel:
+				HandleTimeAccelMessage(packet->data_as_TimeAccel());
+				break;
+			case Net::NetData_HandController:
+				HandleHandCtrlMessage(packet->data_as_HandController());
+				break;
+			case Net::NetData_Thruster:
+				HandleThrusterMessage(packet->data_as_Thruster());
+				break;
+			case Net::NetData_Radar:
+				HandleRadarMessage(packet->data_as_Radar());
+				break;
+			case Net::NetData_XPointer:
+				HandleCrossPointerMessage(packet->data_as_XPointer());
+				break;
+			case Net::NetData_TelemReq:
+				HandleTelemReq(packet->data_as_TelemReq());
+				break;
+			default:
+				if (ZMQData.status == ZeroMQStatus::HOST)
+					LogHost("PACKET DATATYPE INCORRECT");
+				else if (ZMQData.status == ZeroMQStatus::CLIENT)
+					LogClient("PACKET DATATYPE INCORRECT");
+				break;
+
 		}
-
-		start = end + 1;
-		end = input.find_first_of("[]", start);
 	}
-
-	if (start < input.length()) {
-		tokens.push_back(input.substr(start));
-	}
-
-	if (tokens.size() < 2) {
-		//oapiDebugString("Invalid message format");
-		return;
-	}
-
-	const std::string& command = tokens.at(0);
-	const std::string& payload = tokens.at(1);
-
-	if (command == "CHAT")
-		HandleChatMessage(tokens.at(1).c_str());
-
-	else if (command == "SW")
-	{
-		std::string logMessage = "<Recv>: " + input;
-		if (isHost())
-			LogHost(logMessage.c_str());
-		if (isClient())
-			LogClient(logMessage.c_str());
-
-		if (strcmp(lastSent, recvBuffer))
-			HandleSwitchMessage(tokens.at(1).c_str());
-	}
-
-	else if (command == "DL")
-		HandleDskyLightMessage(tokens.at(1).c_str());
-
-	else if (command == "DR")
-		HandleDskyRegMessage(tokens.at(1).c_str());
-
-	else if (command == "MJD")
-	{
-		HandleMJDMessage(tokens.at(1).c_str());
-	}
-
-	else if (command == "TREQ")
-		SendMJD();
-
-	else if (command == "SEAT")
-		HandleSeatMessage(tokens.at(1).c_str());
-
-	else if (command == "FDAI")
-		HandleFdaiMessage(tokens.at(1).c_str());
-
-	else if (command == "SV")
-	{
-		std::string logMessage = "<Recv>: " + input;
-		if (isHost())
-			LogHost(logMessage.c_str());
-		if (isClient())
-			LogClient(logMessage.c_str());
-		//oapiWriteLog("Received state vector message");
-		if (SIVBSeparated)
-			HandleStateVectorMessage(tokens.at(1).c_str());
-	}
-
-	else if (command == "TA")
-		HandleTimeAccelMessage(tokens.at(1).c_str());
-
-	else if (command == "RHC")
-		HandleRhcMessage(tokens.at(1).c_str());
-	else if (command == "THC")
-		HandleThcMessage(tokens.at(1).c_str());
-	else if (command == "ACA")
-		HandleAcaMessage(tokens.at(1).c_str());
-	else if (command == "TTCA")
-		HandleTtcaMessage(tokens.at(1).c_str());
-	else if (command == "RCS")
-		HandleRCSSoundMessage(tokens.at(1).c_str());
-	else if (command == "TH")
-	{
-		std::string logMessage = "<Recv>: " + input;
-		if (isHost())
-			LogHost(logMessage.c_str());
-		if (isClient())
-			LogClient(logMessage.c_str());
-		HandleThrusterMessage(tokens.at(1).c_str());
-	}
-	else if (command == "LAND")
-	{
-		std::string logMessage = "<Recv>: " + input;
-		if (isHost())
-			LogHost(logMessage.c_str());
-		if (isClient())
-			LogClient(logMessage.c_str());
-		//HandleLandedMessage(tokens.at(1).c_str());
-	}
-	else if (command == "RAD")
-	{
-		std::string logMessage = "<Recv>: " + input;
-		if (isClient())
-			LogClient(logMessage.c_str());
-		HandleRadarMessage(tokens.at(1).c_str());
-	}
-	else if (command == "XP")
-	{
-		std::string logMessage = "<Recv>: " + input;
-		if (isClient())
-			LogClient(logMessage.c_str());
-		HandleCrossPointerMessage(tokens.at(1).c_str());
-	}
-		
 	else
 	{
-		oapiDebugString("Unknown command received");
+		if (ZMQData.status == ZeroMQStatus::HOST)
+			LogHost("RECEIVED INVALID PACKET");
+		else if (ZMQData.status == ZeroMQStatus::CLIENT)
+			LogClient("RECEIVED INVALID PACKET");
 	}
+
+	messages.erase(messages.begin());
 }
 
-void Multiplayer::HandleChatMessage(const char* message)
+void Multiplayer::HandleChatMessage(const Net::Chat* chat)
 {
-	onChatMessage(message);
+	onChatMessage(chat->message()->c_str());
 }
 
-void Multiplayer::HandleSwitchMessage(const char* message)
+void Multiplayer::HandleSwitchMessage(const Net::Switch* sw)
 {
-	std::string input = message;
-	
-	// Tokenize the switch command
-	std::vector<std::string> tokens;
-	size_t start = 0;
-	size_t end = input.find_first_of(",");
-
-	while (end != std::string::npos) {
-		if (end > start)
-		{
-			tokens.push_back(input.substr(start, end - start));
-		}
-
-		start = end + 1;
-		end = input.find_first_of(",", start);
-	}
-
-	if (start < input.length()) {
-		tokens.push_back(input.substr(start));
-	}
-
-	if (tokens.size() < 5) {
-		oapiDebugString("Invalid switch message format");
-		return;
-	}
-
-	const std::string vesselName = tokens.at(0);
-	const std::string name = tokens.at(1);
-	const std::string state = tokens.at(2);
-	const std::string guard = tokens.at(3);
-	const std::string hold = tokens.at(4);
-
 	// DEBOUNCE
-	// CLIENT SIDE
-	if (ZMQData.status == ZeroMQStatus::CLIENT)
-	{
-		if (lastSwitch == name && lastSwitchState == std::stoi(state)) 
-		{
-			return;
-		}
-			
-	}
-
+	lastRecvSwitch = sw->name()->str();
+	lastSwitchBlockTime = oapiGetSimTime() + 0.1;
+	
 	// HOST SIDE
 	if (ZMQData.status == ZeroMQStatus::HOST)
 	{
-		if (lastSwitch == name && lastSwitchState == std::stoi(state))
+		if (lastSwitch == sw->name()->str() && lastSwitchState == sw->state())
 		{
 			return;
 		}
 
-		SendSwitch(vesselName.c_str(), name.c_str(), std::stoi(state.c_str()), std::stoi(guard.c_str()), std::stoi(hold.c_str()));
+		SendSwitch(sw->vessel()->c_str(), sw->name()->c_str(), sw->state(), sw->guard(), sw->hold());
 	}
 
-	if (vesselName == "SATURN")
+	if (sw->vessel()->str() == "SATURN")
 	{
-		conn.SetState((char*)name.c_str(), std::stoi(state.c_str()), std::stoi(guard.c_str()), std::stoi(hold.c_str()));
+		conn.SetState((char*)sw->name()->c_str(), sw->state(), sw->guard(), sw->hold());
 	}
-	else if (vesselName == "LEM")
+	else if (sw->vessel()->str() == "LEM")
 	{
-		lemConn.SetState((char*)name.c_str(), std::stoi(state.c_str()), std::stoi(guard.c_str()), std::stoi(hold.c_str()));
+		lemConn.SetState((char*)sw->name()->c_str(), sw->state(), sw->guard(), sw->hold());
 	}
 }
 
-void Multiplayer::HandleDskyLightMessage(const char* message)
+void Multiplayer::HandleDskyLightMessage(const Net::DskyLight* light)
 {
-	std::string input = message;
-
-	// Tokenize the switch command
-	std::vector<std::string> tokens;
-	size_t start = 0;
-	size_t end = input.find_first_of(",");
-
-	while (end != std::string::npos) {
-		if (end > start)
-		{
-			tokens.push_back(input.substr(start, end - start));
-		}
-
-		start = end + 1;
-		end = input.find_first_of(",", start);
+	if (light->dsky()->str() == "CSM")
+	{
+		csmDskyConn.SetState((char*)light->name()->c_str(), light->state());
 	}
-
-	if (start < input.length()) {
-		tokens.push_back(input.substr(start));
+	else if (light->dsky()->str() == "LEM")
+	{
+		lemDskyConn.SetState((char*)light->name()->c_str(), light->state());
 	}
+}
 
-	if (tokens.size() < 3) {
-		oapiDebugString("Invalid switch message format");
+void Multiplayer::HandleDskyRegMessage(const Net::DskyRegister* reg)
+{
+	if (reg->dsky()->str() == "CSM")
+	{
+		csmDskyConn.SetState((char*)reg->name()->c_str(), (char*)reg->state()->c_str());
+	}
+	else if (reg->dsky()->str() == "LEM")
+	{
+		lemDskyConn.SetState((char*)reg->name()->c_str(), (char*)reg->state()->c_str());
+	}
+}
+
+void Multiplayer::HandleMJDMessage(const Net::MJD* mjd)
+{
+	if (ZMQData.status == ZeroMQStatus::HOST)
+	{
+		SendMJD();
 		return;
 	}
-
-	const std::string& dsky = tokens.at(0);
-	const std::string& name = tokens.at(1);
-	const std::string& state = tokens.at(2);
-
-	if (dsky == "CSM")
-	{
-		csmDskyConn.SetState((char*)name.c_str(), std::stoi(state));
-	}
-	else if (dsky == "LEM")
-	{
-		lemDskyConn.SetState((char*)name.c_str(), std::stoi(state));
-	}
-}
-
-void Multiplayer::HandleDskyRegMessage(const char* message)
-{
-	std::string input = message;
-
-	// Tokenize the switch command
-	std::vector<std::string> tokens;
-	size_t start = 0;
-	size_t end = input.find_first_of(",");
-
-	while (end != std::string::npos) {
-		if (end > start)
-		{
-			tokens.push_back(input.substr(start, end - start));
-		}
-
-		start = end + 1;
-		end = input.find_first_of(",", start);
-	}
-
-	if (start < input.length()) {
-		tokens.push_back(input.substr(start));
-	}
-
-	if (tokens.size() < 3) {
-		oapiDebugString("Invalid switch message format");
-		return;
-	}
-
-	const std::string& dsky = tokens.at(0);
-	const std::string& name = tokens.at(1);
-	const std::string& state = tokens.at(2);
-
-	if (dsky == "CSM")
-	{
-		csmDskyConn.SetState((char*)name.c_str(), (char*)state.c_str());
-	}
-	else if (dsky == "LEM")
-	{
-		lemDskyConn.SetState((char*)name.c_str(), (char*)state.c_str());
-	}
-}
-
-void Multiplayer::HandleMJDMessage(const char* message)
-{
-	double mjdNew = stod(message);
+	
+	double mjdNew = mjd->mjd();
 	oapiSetSimMJD(mjdNew);
 	conn.SyncMissionTime();
 	lemConn.SyncMissionTime();
 }
 
-void Multiplayer::HandleSeatMessage(const char* message)
+void Multiplayer::HandleSeatMessage(const Net::ToggleSeats* seat)
 {
-	bool state = stoi(message);
+	bool state = seat->state();
 	//conn.SetVCState(state);
 }
 
-void Multiplayer::HandleFdaiMessage(const char* message)
-{
-	std::string input = message;
-
-	// Tokenize the switch command
-	std::vector<std::string> tokens;
-	size_t start = 0;
-	size_t end = input.find_first_of(",");
-
-	while (end != std::string::npos) {
-		if (end > start)
-		{
-			tokens.push_back(input.substr(start, end - start));
-		}
-
-		start = end + 1;
-		end = input.find_first_of(",", start);
-	}
-
-	if (start < input.length()) {
-		tokens.push_back(input.substr(start));
-	}
-
-	if (tokens.size() < 3) {
-		oapiDebugString("Invalid FDAI message format");
-		return;
-	}
-	 
-	int type = stoi(tokens.at(0));
-	VECTOR3 fdai = { stod(tokens.at(1)), stod(tokens.at(2)), stod(tokens.at(3)) };
-
+void Multiplayer::HandleFdaiMessage(const Net::FDAI* fdai)
+{	
 	// CSM FDAI
-	if (type < 6)
-		conn.SyncFDAI(type, fdai);
+	if (fdai->type() < 6)
+		conn.SyncFDAI(fdai->type(), Vec3_To_VECTOR3(fdai->value()));
 	// LEM FDAI
 	else
-		lemConn.SyncFDAI(type, fdai);
+		lemConn.SyncFDAI(fdai->type(), Vec3_To_VECTOR3(fdai->value()));
 }
 
-void Multiplayer::HandleStateVectorMessage(const char* message)
+void Multiplayer::HandleStateVectorMessage(const Net::StateVector* sv)
 {
-	std::string input = message;
-
-	// Tokenize the switch command
-	std::vector<std::string> tokens;
-	size_t start = 0;
-	size_t end = input.find_first_of(",");
-
-	while (end != std::string::npos) {
-		if (end > start)
-		{
-			tokens.push_back(input.substr(start, end - start));
-		}
-
-		start = end + 1;
-		end = input.find_first_of(",", start);
-	}
-
-	if (start < input.length()) {
-		tokens.push_back(input.substr(start));
-	}
-
-	if (tokens.size() < 18) {
-		oapiDebugString("Invalid SV message format");
+	if (!SIVBSeparated)
 		return;
-	}
-
-	StateVector sv;
 	
-	sv.name = tokens.at(0);
-	sv.rbody = tokens.at(1);
-	sv.pos = { stod(tokens.at(2)), stod(tokens.at(3)), stod(tokens.at(4)) };
-	sv.vel = { stod(tokens.at(5)), stod(tokens.at(6)), stod(tokens.at(7)) };
-	sv.apos = { stod(tokens.at(8)), stod(tokens.at(9)), stod(tokens.at(10)) };
-	sv.avel = { stod(tokens.at(11)), stod(tokens.at(12)), stod(tokens.at(13)) };
-	sv.tvec = { stod(tokens.at(14)), stod(tokens.at(15)), stod(tokens.at(16)) };
-	sv.mjd = stod(tokens.at(17));
-
 	// Remove whitespace from rbody
-	if (!sv.rbody.empty() && sv.rbody.front() == ' ')
-		sv.rbody.erase(0, 1);
-
-	// Apply orientation and angular veocity
-	OBJHANDLE hVes = oapiGetVesselByName(const_cast<char*>(sv.name.c_str()));
-	VESSEL* ves = oapiGetVesselInterface(hVes);
-
-	ves->SetGlobalOrientation(sv.apos);
-	ves->SetAngularVel(sv.avel);
+	if (!sv->rbody()->str().empty() && sv->rbody()->str().front() == ' ')
+		sv->rbody()->str().erase(0, 1);
 
 	// Erase the last state vector from the list
 	for (size_t i = 0; i < lastStateVectors.size(); i++)
 	{
 		StateVector& lsv = lastStateVectors.at(i);
-		if (lsv.name == sv.name)
+		if (lsv.name == sv->vessel()->str())
 		{
 			lastStateVectors.erase(lastStateVectors.begin() + i);
 		}
@@ -1148,327 +1074,77 @@ void Multiplayer::HandleStateVectorMessage(const char* message)
 	// Add state vector to the list
 	for (size_t i = 0; i < stateVectors.size(); i++)
 	{
-		if (stateVectors[i].name == sv.name)
+		if (stateVectors[i].name == sv->vessel()->str())
 		{
 			lastStateVectors.push_back(stateVectors.at(i));
 			stateVectors.erase(stateVectors.begin() + i);
 		}
 	}
 
-	stateVectors.push_back(sv);
+	StateVector temp;
+	temp.name = sv->vessel()->str();
+	temp.mjd = sv->simt();
+	temp.rbody = sv->rbody()->str();
+	temp.pos = Vec3_To_VECTOR3(sv->pos());
+	temp.vel = Vec3_To_VECTOR3(sv->vel());
+	temp.rot = Mat3_To_MATRIX3(sv->rot());
+	temp.avel = Vec3_To_VECTOR3(sv->avel());
+	temp.tvec = Vec3_To_VECTOR3(sv->tvec());
+
+	stateVectors.push_back(temp);
 }
 
-void Multiplayer::HandleTimeAccelMessage(const char* message)
+void Multiplayer::HandleTimeAccelMessage(const Net::TimeAccel* ta)
 {
-	double timeAccel = stod(message);
+	double timeAccel = ta->time_acc();
 	oapiSetTimeAcceleration(timeAccel);
 	//oapiDebugString("Time Acceleration Changed");
 }
 
-void Multiplayer::HandleRhcMessage(const char* message)
+void Multiplayer::HandleHandCtrlMessage(const Net::HandController* hc)
 {
-	std::string input = message;
-
-	// Tokenize the switch command
-	std::vector<std::string> tokens;
-	size_t start = 0;
-	size_t end = input.find_first_of(",");
-
-	while (end != std::string::npos) {
-		if (end > start)
-		{
-			tokens.push_back(input.substr(start, end - start));
-		}
-
-		start = end + 1;
-		end = input.find_first_of(",", start);
+	switch (hc->type())
+	{
+		case Net::e_HandController_rhc:
+			conn.SendRhc(Vec3_To_VECTOR3(hc->value()));
+			break;
+		case Net::e_HandController_thc:
+			conn.SendThc(Vec3_To_VECTOR3(hc->value()));
+			break;
+		case Net::e_HandController_aca:
+			lemConn.SendAca(Vec3_To_VECTOR3(hc->value()));
+			break;
+		case Net::e_HandController_ttca:
+			lemConn.SendTtca(Vec3_To_VECTOR3(hc->value()));
+			break;
+		default:
+			break;
 	}
-
-	if (start < input.length()) {
-		tokens.push_back(input.substr(start));
-	}
-
-	if (tokens.size() < 3) {
-		oapiDebugString("Invalid RHC message format");
-		return;
-	}
-
-	VECTOR3 rhc = { stod(tokens.at(0)), stod(tokens.at(1)), stod(tokens.at(2)) };
-
-	conn.SendRhc(rhc);
 }
 
-void Multiplayer::HandleThcMessage(const char* message)   
+void Multiplayer::HandleThrusterMessage(const Net::Thruster* th)
 {
-	std::string input = message;
-
-	// Tokenize the switch command
-	std::vector<std::string> tokens;
-	size_t start = 0;
-	size_t end = input.find_first_of(",");
-
-	while (end != std::string::npos) {
-		if (end > start)
-		{
-			tokens.push_back(input.substr(start, end - start));
-		}
-
-		start = end + 1;
-		end = input.find_first_of(",", start);
-	}
-
-	if (start < input.length()) {
-		tokens.push_back(input.substr(start));
-	}
-
-	if (tokens.size() < 3) {
-		oapiDebugString("Invalid THC message format");
-		return;
-	}
-
-	VECTOR3 thc = { stod(tokens.at(0)), stod(tokens.at(1)), stod(tokens.at(2)) };
-
-	conn.SendThc(thc);
-}
-
-void Multiplayer::HandleAcaMessage(const char* message)
-{
-	std::string input = message;
-
-	// Tokenize the switch command
-	std::vector<std::string> tokens;
-	size_t start = 0;
-	size_t end = input.find_first_of(",");
-
-	while (end != std::string::npos) {
-		if (end > start)
-		{
-			tokens.push_back(input.substr(start, end - start));
-		}
-
-		start = end + 1;
-		end = input.find_first_of(",", start);
-	}
-
-	if (start < input.length()) {
-		tokens.push_back(input.substr(start));
-	}
-
-	if (tokens.size() < 3) {
-		oapiDebugString("Invalid ACA message format");
-		return;
-	}
-
-	VECTOR3 aca = { stod(tokens.at(0)), stod(tokens.at(1)), stod(tokens.at(2)) };
-
-	lemConn.SendAca(aca);
-}
-
-void Multiplayer::HandleTtcaMessage(const char* message)
-{
-	std::string input = message;
-
-	// Tokenize the switch command
-	std::vector<std::string> tokens;
-	size_t start = 0;
-	size_t end = input.find_first_of(",");
-
-	while (end != std::string::npos) {
-		if (end > start)
-		{
-			tokens.push_back(input.substr(start, end - start));
-		}
-
-		start = end + 1;
-		end = input.find_first_of(",", start);
-	}
-
-	if (start < input.length()) {
-		tokens.push_back(input.substr(start));
-	}
-
-	if (tokens.size() < 3) {
-		oapiDebugString("Invalid TTCA message format");
-		return;
-	}
-
-	VECTOR3 ttca = { stod(tokens.at(0)), stod(tokens.at(1)), stod(tokens.at(2)) };
-
-	lemConn.SendTtca(ttca);
-}
-
-void Multiplayer::HandleRCSSoundMessage(const char* message)
-{
-	std::string input = message;
-
-	// Tokenize the switch command
-	std::vector<std::string> tokens;
-	size_t start = 0;
-	size_t end = input.find_first_of(",");
-
-	while (end != std::string::npos) {
-		if (end > start)
-		{
-			tokens.push_back(input.substr(start, end - start));
-		}
-
-		start = end + 1;
-		end = input.find_first_of(",", start);
-	}
-
-	if (start < input.length()) {
-		tokens.push_back(input.substr(start));
-	}
-
-	if (tokens.size() < 2) {
-		oapiDebugString("Invalid RCS sound message format");
-		return;
-	}
-
-	bool sound = stoi(tokens.at(0));
-	bool sustain = stoi(tokens.at(1));
-
-	conn.SendRCSSound(sound, sustain);
-}
-
-void Multiplayer::HandleThrusterMessage(const char* message)
-{
-	std::string input = message;
-
-	// Tokenize the switch command
-	std::vector<std::string> tokens;
-	size_t start = 0;
-	size_t end = input.find_first_of(",");
-
-	while (end != std::string::npos) {
-		if (end > start)
-		{
-			tokens.push_back(input.substr(start, end - start));
-		}
-
-		start = end + 1;
-		end = input.find_first_of(",", start);
-	}
-
-	if (start < input.length()) {
-		tokens.push_back(input.substr(start));
-	}
-
-	if (tokens.size() < 3) {
-		oapiDebugString("Invalid Thruster message format");
-		return;
-	}
-
-	std::string name = tokens.at(0);
-	int index = stoi(tokens.at(1));
-	double value = stod(tokens.at(2));
-
-	if (name == "th_rcs" || name == "th_dust" || name == "th_hover")
-		lemConn.SendThruster(name.c_str(), index, value);
+	if (th->thruster()->str() == "th_rcs" || th->thruster()->str() == "th_dust" || th->thruster()->str() == "th_hover")
+		lemConn.SendThruster(th->thruster()->c_str(), th->index(), th->value());
 	else
-		conn.SendThruster(name.c_str(), index, value);
+		conn.SendThruster(th->thruster()->c_str(), th->index(), th->value());
 }
 
-void Multiplayer::HandleLandedMessage(const char* message)
+void Multiplayer::HandleRadarMessage(const Net::Radar* rad)
 {
-	std::string input = message;
-
-	// Tokenize the switch command
-	std::vector<std::string> tokens;
-	size_t start = 0;
-	size_t end = input.find_first_of(",");
-
-	while (end != std::string::npos) {
-		if (end > start)
-		{
-			tokens.push_back(input.substr(start, end - start));
-		}
-
-		start = end + 1;
-		end = input.find_first_of(",", start);
-	}
-
-	if (start < input.length()) {
-		tokens.push_back(input.substr(start));
-	}
-
-	if (tokens.size() < 1) {
-		oapiDebugString("Invalid LEM Landed message format");
-		return;
-	}
-
-	bool state = stoi(tokens.at(0));
-
-	lemConn.SendLanded(state);
-}
-
-void Multiplayer::HandleRadarMessage(const char* message)
-{
-	std::string input = message;
-
-	// Tokenize the switch command
-	std::vector<std::string> tokens;
-	size_t start = 0;
-	size_t end = input.find_first_of(",");
-
-	while (end != std::string::npos) {
-		if (end > start)
-		{
-			tokens.push_back(input.substr(start, end - start));
-		}
-
-		start = end + 1;
-		end = input.find_first_of(",", start);
-	}
-
-	if (start < input.length()) {
-		tokens.push_back(input.substr(start));
-	}
-
-	if (tokens.size() < 3) {
-		oapiDebugString("Invalid LEM radar message format");
-		return;
-	}
-
 	ConnectorMessage cm;
 	cm.destination = MP_PANEL_INTERFACE;
 	cm.messageType = MP_PanelConnector::MP_PANEL_SET_RADAR;
-	cm.val1.dValue = stod(tokens.at(0));
-	cm.val2.dValue = stod(tokens.at(1));
-	cm.val3.dValue = stod(tokens.at(2));
+	cm.val1.dValue = rad->range();
+	cm.val2.dValue = rad->rate();
+	cm.val3.dValue = rad->light();
 	lemConn.SendMessage(cm);
 }
 
-void Multiplayer::HandleCrossPointerMessage(const char* message)
+void Multiplayer::HandleCrossPointerMessage(const Net::XPointer* xp)
 {
-	std::string input = message;
-
-	// Tokenize the switch command
-	std::vector<std::string> tokens;
-	size_t start = 0;
-	size_t end = input.find_first_of(",");
-
-	while (end != std::string::npos) {
-		if (end > start)
-		{
-			tokens.push_back(input.substr(start, end - start));
-		}
-
-		start = end + 1;
-		end = input.find_first_of(",", start);
-	}
-
-	if (start < input.length()) {
-		tokens.push_back(input.substr(start));
-	}
-
-	if (tokens.size() < 6) {
-		oapiDebugString("Invalid LEM cross pointer message format");
-		return;
-	}
-
-	VECTOR3 left = { stod(tokens.at(0)), stod(tokens.at(1)), stod(tokens.at(2)) };
-	VECTOR3 right = { stod(tokens.at(3)), stod(tokens.at(4)), stod(tokens.at(5)) };
+	VECTOR3 left = Vec3_To_VECTOR3(xp->left());
+	VECTOR3 right = Vec3_To_VECTOR3(xp->right());
 
 	ConnectorMessage cm;
 	cm.destination = MP_PANEL_INTERFACE;
@@ -1476,6 +1152,26 @@ void Multiplayer::HandleCrossPointerMessage(const char* message)
 	cm.val1.vValue = left;
 	cm.val2.vValue = right;
 	lemConn.SendMessage(cm);
+}
+
+void Multiplayer::HandleTelemReq(const Net::TelemReq* tr)
+{
+	TelemSchedule ts;
+
+	ts.type = tr->type();
+	ts.freq = tr->freq();
+	ts.lastSent = 0.0;
+
+	for (size_t i = 0; i < telemSchedule.size(); i++)
+	{
+		if (telemSchedule.at(i).type == ts.type)
+			telemSchedule.erase(telemSchedule.begin()+i);
+
+		
+	}
+
+	if (ts.freq != 0)
+		telemSchedule.push_back(ts);
 }
 
 void Multiplayer::Disconnect()
@@ -1510,6 +1206,7 @@ Multiplayer::~Multiplayer()
 	Disconnect();
 	oapiCloseFile(mpLogFileClient, FILE_OUT);
 	oapiCloseFile(mpLogFileHost, FILE_OUT);
+	delete builder;
 }
 
 void Multiplayer::LogClient(const char* message)
@@ -1530,6 +1227,55 @@ void Multiplayer::LogHost(const char* message)
 	if (mpLogFileHost) {
 		oapiWriteLine(mpLogFileHost, const_cast<char*>(buf.c_str()));
 	}
+}
+
+VECTOR3 Multiplayer::Vec3_To_VECTOR3(const Net::Vec3* vec3)
+{
+	VECTOR3 result;
+	result.x = vec3->x();
+	result.y = vec3->y();
+	result.z = vec3->z();
+	return result;
+}
+
+Net::Vec3 Multiplayer::VECTOR3_To_Vec3(VECTOR3 vector3)
+{
+	Net::Vec3 result = { vector3.x, vector3.y, vector3.z };
+	return result;
+}
+
+MATRIX3 Multiplayer::Mat3_To_MATRIX3(const Net::Mat3* mat3)
+{
+	MATRIX3 result;
+
+	result.m11 = mat3->m11();
+	result.m12 = mat3->m12();
+	result.m13 = mat3->m13();
+	result.m21 = mat3->m21();
+	result.m22 = mat3->m22();
+	result.m23 = mat3->m23();
+	result.m31 = mat3->m31();
+	result.m32 = mat3->m32();
+	result.m33 = mat3->m33();
+
+	return result;
+}
+
+Net::Mat3 Multiplayer::MATRIX3_To_Mat3(MATRIX3 matrix3)
+{
+	Net::Mat3 result = { 
+		matrix3.m11,
+		matrix3.m12,
+		matrix3.m13,
+		matrix3.m21,
+		matrix3.m22,
+		matrix3.m23,
+		matrix3.m31,
+		matrix3.m32,
+		matrix3.m33
+	};
+	
+	return result;
 }
 
 bool Multiplayer::isHost()
@@ -1602,29 +1348,48 @@ const char* Multiplayer::getPORT()
 	return cPort;
 }
 
+bool Multiplayer::SendPacketBroadcast()
+{
+	if (!ZMQData.status == ZeroMQStatus::HOST)
+		return false;
+
+	Broadcast(builder->GetBufferPointer(), builder->GetSize());
+	builder->Clear();
+	return true;
+}
+
+bool Multiplayer::SendPacketExplicit()
+{
+	SendExplicit(builder->GetBufferPointer(), builder->GetSize());
+	builder->Clear();
+	return true;
+}
+
 bool Multiplayer::SendChat(const char* message)
 {
-	if (ZMQData.status == ZeroMQStatus::CLIENT)
-	{ 
-		char buf[512];
-		sprintf(buf, "[CHAT]Chat(Server): %s", message);
-		SendExplicit(buf);
-		sentBytes += strlen(buf);
-	}
+	flatbuffers::Offset<flatbuffers::String> from = builder->CreateString("Sender");
+	flatbuffers::Offset<flatbuffers::String> to = builder->CreateString("Receiver");
+	flatbuffers::Offset<flatbuffers::String> msg = builder->CreateString(message);
 
-	else if (ZMQData.status == ZeroMQStatus::HOST)
-	{
-		char buf[512];
-		sprintf(buf,"[CHAT]Chat(Server): %s", message);
-		Broadcast(buf);
-		sentBytes += strlen(buf);
-	}
+	flatbuffers::Offset<Net::Chat> chat = Net::CreateChat(*builder, from, to, msg);
+	flatbuffers::Offset<Net::NetPacket> packet = Net::CreateNetPacket(*builder, Net::NetData_Chat, chat.Union());
+	builder->Finish(packet);
 
+	if (ZMQData.status == ZeroMQStatus::HOST && debugVerbose)
+		LogHost("SEND CHAT");
+	
+	SendPacketExplicit();
 	return true;
 }
 
 bool Multiplayer::SendSwitch(const char* vessel, const char* name, int state, bool guard, bool hold)
 {
+	// DEBOUNCE (CLIENT)
+	if (ZMQData.status == ZeroMQStatus::CLIENT && !strcmp(lastRecvSwitch.c_str(), name) && oapiGetSimTime() < lastSwitchBlockTime)
+	{
+		return false;
+	}
+
 	lastSwitch = name;
 	lastSwitchState = state;
 
@@ -1652,29 +1417,18 @@ bool Multiplayer::SendSwitch(const char* vessel, const char* name, int state, bo
 	}
 
 	
-	if (ZMQData.status == ZeroMQStatus::CLIENT)
-	{
-		char buf[512];
-		sprintf(buf, "[SW]%s,%s,%d, %d, %d", vessel, name, state, guard, 1);
-		SendExplicit(buf);
-		sentBytes += strlen(buf);
-		std::string logMsg = "<SEND>: " + std::string(buf);
-		LogClient(logMsg.c_str());
-		return true;
-	}
-	else if (ZMQData.status == ZeroMQStatus::HOST)
-	{
-		char buf[512];
-		sprintf(buf, "[SW]%s,%s,%d, %d, %d", vessel, name, state, guard, 1);
-		Broadcast(buf);
-		sentBytes += strlen(buf);
-		std::string logMsg = "<SEND>: " + std::string(buf);
-		LogHost(logMsg.c_str());
-		return true;
-	}
+	flatbuffers::Offset<flatbuffers::String> ves = builder->CreateString(vessel);
+	flatbuffers::Offset<flatbuffers::String> nam = builder->CreateString(name);
 
+	flatbuffers::Offset<Net::Switch> sw = Net::CreateSwitch(*builder, oapiGetSimTime(), ves, nam, state, guard, 1);
+	flatbuffers::Offset<Net::NetPacket> packet = Net::CreateNetPacket(*builder, Net::NetData_Switch, sw.Union());
+	builder->Finish(packet);
+
+	if (ZMQData.status == ZeroMQStatus::HOST && debugVerbose)
+		LogHost("SEND SWITCH");
 	
-	return false;
+	SendPacketExplicit();
+	return true;
 }
 
 bool Multiplayer::SendDskyLight(const char* dsky, const char* name, bool state)
@@ -1683,15 +1437,20 @@ bool Multiplayer::SendDskyLight(const char* dsky, const char* name, bool state)
 
 	if (ZMQData.status == ZeroMQStatus::HOST)
 	{
-		char buf[512];
-		sprintf(buf, "[DL]%s,%s,%d", dsky, name, state);
-		Broadcast(buf);
-		sentBytes += strlen(buf);
-		std::string logMsg = "<SEND>: " + std::string(buf);
-		LogHost(logMsg.c_str());
+		flatbuffers::Offset<flatbuffers::String> dsk = builder->CreateString(dsky);
+		flatbuffers::Offset<flatbuffers::String> nam = builder->CreateString(name);
+
+		flatbuffers::Offset<Net::DskyLight> dskyLight = Net::CreateDskyLight(*builder, dsk, nam, state);
+		flatbuffers::Offset<Net::NetPacket> packet = Net::CreateNetPacket(*builder, Net::NetData_DskyLight, dskyLight.Union());
+		builder->Finish(packet);
+
+		if (ZMQData.status == ZeroMQStatus::HOST && debugVerbose)
+			LogHost("SEND DSKY LIGHT");
+		
+		SendPacketBroadcast();
 		return true;
 	}
-	
+
 	return false;
 }
 
@@ -1701,12 +1460,18 @@ bool Multiplayer::SendDskyReg(const char* dsky,const char* name, const char* sta
 
 	if (ZMQData.status == ZeroMQStatus::HOST)
 	{
-		char buf[512];
-		sprintf(buf, "[DR]%s,%s,%s", dsky, name, state);
-		Broadcast(buf);
-		sentBytes += strlen(buf);
-		std::string logMsg = "<SEND>: " + std::string(buf);
-		LogHost(logMsg.c_str());
+		flatbuffers::Offset<flatbuffers::String> dsk = builder->CreateString(dsky);
+		flatbuffers::Offset<flatbuffers::String> nam = builder->CreateString(name);
+		flatbuffers::Offset<flatbuffers::String> sta = builder->CreateString(state);
+
+		flatbuffers::Offset<Net::DskyRegister> dskyReg = Net::CreateDskyRegister(*builder, dsk, nam, sta);
+		flatbuffers::Offset<Net::NetPacket> packet = Net::CreateNetPacket(*builder, Net::NetData_DskyRegister, dskyReg.Union());
+		builder->Finish(packet);
+
+		if (ZMQData.status == ZeroMQStatus::HOST && debugVerbose)
+			LogHost("SEND DSKY REGISTER");
+		
+		SendPacketBroadcast();
 		return true;
 	}
 	
@@ -1715,73 +1480,49 @@ bool Multiplayer::SendDskyReg(const char* dsky,const char* name, const char* sta
 
 bool Multiplayer::SendMJD()
 {
-	if (ZMQData.status == ZeroMQStatus::HOST)
-	{
-		char buf[512];
-		sprintf(buf, "[MJD]%.6f", oapiGetSimMJD());
-		Broadcast(buf);
-		sentBytes += strlen(buf);
-		std::string logMsg = "<SEND>: " + std::string(buf);
-		LogHost(logMsg.c_str());
-		return true;
-	}
-	return false;
-}
+	// NOTE:  When Client Sends MJD, Server replies with their MJD and client syncs.
+	
+	flatbuffers::Offset<Net::MJD> mjd = Net::CreateMJD(*builder, oapiGetSimMJD());
+	flatbuffers::Offset<Net::NetPacket> packet = Net::CreateNetPacket(*builder, Net::NetData_MJD, mjd.Union());
+	builder->Finish(packet);
 
-bool Multiplayer::SendTimeSyncReq()
-{
-	if (ZMQData.status == ZeroMQStatus::CLIENT)
-	{
-		char buf[512];
-		sprintf(buf, "[TREQ] ");
-		SendExplicit(buf);
-		sentBytes += strlen(buf);
-		std::string logMsg = "<SEND>: " + std::string(buf);
-		LogHost(logMsg.c_str());
-		return true;
-	}
-	return false;
+	if (ZMQData.status == ZeroMQStatus::HOST && debugVerbose)
+		LogHost("SEND MJD");
+	
+	SendPacketExplicit();
+	return true;
 }
 
 bool Multiplayer::SendToggleSeats(bool bYN)
 {
-	if (ZMQData.status == ZeroMQStatus::CLIENT)
-	{
-		char buf[512];
-		sprintf(buf, "[SEAT]%d", bYN);
-		SendExplicit(buf);
-		sentBytes += strlen(buf);
-		std::string logMsg = "<SEND>: " + std::string(buf);
-		LogHost(logMsg.c_str());
-		return true;
-	}
-	else if (ZMQData.status == ZeroMQStatus::HOST)
-	{
-		char buf[512];
-		sprintf(buf, "[SEAT]%d", bYN);
-		Broadcast(buf);
-		sentBytes += strlen(buf);
-		std::string logMsg = "<SEND>: " + std::string(buf);
-		LogHost(logMsg.c_str());
-		return true;
-	}
-	return false;
+	flatbuffers::Offset<Net::ToggleSeats> seats = Net::CreateToggleSeats(*builder, bYN);
+	flatbuffers::Offset<Net::NetPacket> packet = Net::CreateNetPacket(*builder, Net::NetData_ToggleSeats, seats.Union());
+	builder->Finish(packet);
+
+	if (ZMQData.status == ZeroMQStatus::HOST && debugVerbose)
+		LogHost("SEND SEATS");
+
+	SendPacketExplicit();
+	return true;
 }
 
 bool Multiplayer::SendFDAI(int type, VECTOR3 fdai)
 {
 	if ((SIVBSepTriggerrd && oapiGetSimTime() < SIVBSepTime + SIVBSepDuration)) return false;
-	
+
 	if (ZMQData.status == ZeroMQStatus::HOST)
 	{
-		char buf[512];
-		sprintf(buf, "[FDAI]%d, %f, %f, %f", type, fdai.x, fdai.y, fdai.z);
-		Broadcast(buf);
-		sentBytes += strlen(buf);
-		std::string logMsg = "<SEND>: " + std::string(buf);
-		LogHost(logMsg.c_str());
+		flatbuffers::Offset<Net::FDAI> FDAI = Net::CreateFDAI(*builder, type, &VECTOR3_To_Vec3(fdai));
+		flatbuffers::Offset<Net::NetPacket> packet = Net::CreateNetPacket(*builder, Net::NetData_FDAI, FDAI.Union());
+		builder->Finish(packet);
+
+		if (ZMQData.status == ZeroMQStatus::HOST && debugVerbose)
+			LogHost("SEND FDAI");
+
+		SendPacketBroadcast();
 		return true;
 	}
+
 	return false;
 }
 
@@ -1806,46 +1547,60 @@ bool Multiplayer::SendStateVector(const char* craft)
 	sv.rbody = buf;
 	oapiGetRelativePos(ves->GetHandle(), vs.rbody, &sv.pos);
 	oapiGetRelativeVel(ves->GetHandle(), vs.rbody, &sv.vel);
-	ves->GetGlobalOrientation(sv.apos);
+	ves->GetRotationMatrix(sv.rot);
 	ves->GetAngularVel(sv.avel);
 	ves->GetThrustVector(sv.tvec);
 	sv.mjd = oapiGetSimTime();
 
-	sprintf(buf, "[SV]%s, %s, %f, %f, %f, %f, %f, %f, %f, %f, %f, %f, %f, %f, %f, %f, %f, %f", sv.name.c_str(), sv.rbody.c_str(), sv.pos.x, sv.pos.y, sv.pos.z, sv.vel.x, sv.vel.y, sv.vel.z, sv.apos.x, sv.apos.y, sv.apos.z, sv.avel.x, sv.avel.y, sv.avel.z, sv.tvec.x, sv.tvec.y, sv.tvec.z, sv.mjd);
-	Broadcast(buf);
-	sentBytes += strlen(buf);
-	std::string logMsg = "<SEND>: " + std::string(buf);
-	LogHost(logMsg.c_str());
+	flatbuffers::Offset<flatbuffers::String> nam = builder->CreateString(sv.name);
+	flatbuffers::Offset<flatbuffers::String> rbo = builder->CreateString(sv.rbody);
+
+	flatbuffers::Offset<Net::StateVector> stateVector = Net::CreateStateVector(
+		*builder,
+		oapiGetSimTime(),
+		nam,
+		rbo,
+		&VECTOR3_To_Vec3(sv.pos),
+		&VECTOR3_To_Vec3(sv.vel),
+		&MATRIX3_To_Mat3(sv.rot),
+		&VECTOR3_To_Vec3(sv.avel),
+		&VECTOR3_To_Vec3(sv.tvec));
+
+	flatbuffers::Offset<Net::NetPacket> packet = Net::CreateNetPacket(*builder, Net::NetData_StateVector, stateVector.Union());
+	builder->Finish(packet);
+
+	if (ZMQData.status == ZeroMQStatus::HOST && debugVerbose)
+		LogHost("SEND STATE VECTOR");
+
+	SendPacketBroadcast();
 	return true;
 }
 
 bool Multiplayer::SendTimeAccel(double accel)
 {
-		char buf[512];
-		sprintf(buf, "[TA]%f", accel);
-		
-		if (ZMQData.status == ZeroMQStatus::HOST)
-			Broadcast(buf);
-		else if (ZMQData.status == ZeroMQStatus::CLIENT)
-			SendExplicit(buf);
-		sentBytes += strlen(buf);
-		std::string logMsg = "<SEND>: " + std::string(buf);
-		LogHost(logMsg.c_str());
-		return true;
+	flatbuffers::Offset<Net::TimeAccel> timeAccel = Net::CreateTimeAccel(*builder, accel);
+	flatbuffers::Offset<Net::NetPacket> packet = Net::CreateNetPacket(*builder, Net::NetData_TimeAccel, timeAccel.Union());
+	builder->Finish(packet);
 
-	return false;
+	if (ZMQData.status == ZeroMQStatus::HOST && debugVerbose)
+		LogHost("SEND TIME ACCEL");
+
+	SendPacketExplicit();
+	return true;
 }
 
 bool Multiplayer::SendRhc(VECTOR3 rhc)
 {
-	char buf[512];
 	if (ZMQData.status == ZeroMQStatus::CLIENT)
 	{
-		sprintf(buf, "[RHC]%f,%f,%f", rhc.x, rhc.y, rhc.z);
-		SendExplicit(buf);
-		sentBytes += strlen(buf);
-		std::string logMsg = "<SEND>: " + std::string(buf);
-		LogClient(logMsg.c_str());
+		flatbuffers::Offset<Net::HandController> hc = Net::CreateHandController(*builder, Net::e_HandController_rhc, &VECTOR3_To_Vec3(rhc));
+		flatbuffers::Offset<Net::NetPacket> packet = Net::CreateNetPacket(*builder, Net::NetData_HandController, hc.Union());
+		builder->Finish(packet);
+
+		if (debugVerbose)
+			LogClient("SEND RHC");
+
+		SendPacketExplicit();
 		return true;
 	}
 	return false;
@@ -1853,14 +1608,16 @@ bool Multiplayer::SendRhc(VECTOR3 rhc)
 
 bool Multiplayer::SendThc(VECTOR3 thc)
 {
-	char buf[512];
 	if (ZMQData.status == ZeroMQStatus::CLIENT)
 	{
-		sprintf(buf, "[THC]%f,%f,%f", thc.x, thc.y, thc.z);
-		SendExplicit(buf);
-		sentBytes += strlen(buf);
-		std::string logMsg = "<SEND>: " + std::string(buf);
-		LogClient(logMsg.c_str());
+		flatbuffers::Offset<Net::HandController> hc = Net::CreateHandController(*builder, Net::e_HandController_thc, &VECTOR3_To_Vec3(thc));
+		flatbuffers::Offset<Net::NetPacket> packet = Net::CreateNetPacket(*builder, Net::NetData_HandController, hc.Union());
+		builder->Finish(packet);
+
+		if (debugVerbose)
+			LogClient("SEND THC");
+
+		SendPacketExplicit();
 		return true;
 	}
 	return false;
@@ -1868,14 +1625,16 @@ bool Multiplayer::SendThc(VECTOR3 thc)
 
 bool Multiplayer::SendAca(VECTOR3 aca)
 {
-	char buf[512];
 	if (ZMQData.status == ZeroMQStatus::CLIENT)
 	{
-		sprintf(buf, "[ACA]%f,%f,%f", aca.x, aca.y, aca.z);
-		SendExplicit(buf);
-		sentBytes += strlen(buf);
-		std::string logMsg = "<SEND>: " + std::string(buf);
-		LogClient(logMsg.c_str());
+		flatbuffers::Offset<Net::HandController> hc = Net::CreateHandController(*builder, Net::e_HandController_aca, &VECTOR3_To_Vec3(aca));
+		flatbuffers::Offset<Net::NetPacket> packet = Net::CreateNetPacket(*builder, Net::NetData_HandController, hc.Union());
+		builder->Finish(packet);
+
+		if (debugVerbose)
+			LogClient("SEND ACA");
+
+		SendPacketExplicit();
 		return true;
 	}
 	return false;
@@ -1883,29 +1642,16 @@ bool Multiplayer::SendAca(VECTOR3 aca)
 
 bool Multiplayer::SendTtca(VECTOR3 ttca)
 {
-	char buf[512];
 	if (ZMQData.status == ZeroMQStatus::CLIENT)
 	{
-		sprintf(buf, "[TTCA]%f,%f,%f", ttca.x, ttca.y, ttca.z);
-		SendExplicit(buf);
-		sentBytes += strlen(buf);
-		std::string logMsg = "<SEND>: " + std::string(buf);
-		LogClient(logMsg.c_str());
-		return true;
-	}
-	return false;
-}
+		flatbuffers::Offset<Net::HandController> hc = Net::CreateHandController(*builder, Net::e_HandController_ttca, &VECTOR3_To_Vec3(ttca));
+		flatbuffers::Offset<Net::NetPacket> packet = Net::CreateNetPacket(*builder, Net::NetData_HandController, hc.Union());
+		builder->Finish(packet);
 
-bool Multiplayer::SendRCSSound(bool sound, bool sustain)
-{
-	char buf[512];
-	if (ZMQData.status == ZeroMQStatus::HOST)
-	{
-		sprintf(buf, "[RCS]%d,%d", sound ? 1 : 0, sustain ? 1 : 0);
-		Broadcast(buf);
-		sentBytes += strlen(buf);
-		std::string logMsg = "<SEND>: " + std::string(buf);
-		LogHost(logMsg.c_str());
+		if (debugVerbose)
+			LogClient("SEND TTCA");
+
+		SendPacketExplicit();
 		return true;
 	}
 	return false;
@@ -1913,29 +1659,18 @@ bool Multiplayer::SendRCSSound(bool sound, bool sustain)
 
 bool Multiplayer::SendThruster(const char* name, int index, double value)
 {
-	char buf[512];
 	if (ZMQData.status == ZeroMQStatus::HOST)
 	{
-		sprintf(buf, "[TH]%s,%d,%f", name, index, value);
-		Broadcast(buf);
-		sentBytes += strlen(buf);
-		std::string logMsg = "<SEND>: " + std::string(buf);
-		LogHost(logMsg.c_str());
-		return true;
-	}
-	return false;
-}
+		flatbuffers::Offset<flatbuffers::String> nam = builder->CreateString(name);
 
-bool Multiplayer::SendLanded(bool state)
-{
-	char buf[512];
-	if (ZMQData.status == ZeroMQStatus::HOST)
-	{
-		sprintf(buf, "[LAND]%b", state);
-		Broadcast(buf);
-		sentBytes += strlen(buf);
-		std::string logMsg = "<SEND>: " + std::string(buf);
-		LogHost(logMsg.c_str());
+		flatbuffers::Offset<Net::Thruster> thruster = Net::CreateThruster(*builder, nam, index, value);
+		flatbuffers::Offset<Net::NetPacket> packet = Net::CreateNetPacket(*builder, Net::NetData_Thruster, thruster.Union());
+		builder->Finish(packet);
+
+		if (ZMQData.status == ZeroMQStatus::HOST && debugVerbose)
+			LogHost("SEND THRUSTER");
+		
+		SendPacketBroadcast();
 		return true;
 	}
 	return false;
@@ -1951,16 +1686,19 @@ bool Multiplayer::SendRadar(double range, double rate, double light)
 	
 	sendRadar = false;
 
-	char buf[512];
 	if (ZMQData.status == ZeroMQStatus::HOST)
 	{
-		sprintf(buf, "[RAD]%f,%f,%f", range, rate, light);
-		Broadcast(buf);
-		sentBytes += strlen(buf);
-		std::string logMsg = "<SEND>: " + std::string(buf);
-		LogHost(logMsg.c_str());
+		flatbuffers::Offset<Net::Radar> radar = Net::CreateRadar(*builder, range, rate, light);
+		flatbuffers::Offset<Net::NetPacket> packet = Net::CreateNetPacket(*builder, Net::NetData_Radar, radar.Union());
+		builder->Finish(packet);
+
+		if (ZMQData.status == ZeroMQStatus::HOST && debugVerbose)
+			LogHost("SEND RADAR");
+
+		SendPacketBroadcast();
 		return true;
 	}
+
 	return false;
 }
 
@@ -1977,12 +1715,106 @@ bool Multiplayer::SendCrossPointer(VECTOR3 left, VECTOR3 right)
 	char buf[512];
 	if (ZMQData.status == ZeroMQStatus::HOST)
 	{
-		sprintf(buf, "[XP]%f,%f,%f,%f,%f,%f", left.x, left.y, left.z, right.x, right.y, right.z);
-		Broadcast(buf);
-		sentBytes += strlen(buf);
-		std::string logMsg = "<SEND>: " + std::string(buf);
-		LogHost(logMsg.c_str());
+		flatbuffers::Offset<Net::XPointer> xPointer = Net::CreateXPointer(*builder, &VECTOR3_To_Vec3(left), &VECTOR3_To_Vec3(right));
+		flatbuffers::Offset<Net::NetPacket> packet = Net::CreateNetPacket(*builder, Net::NetData_XPointer, xPointer.Union());
+		builder->Finish(packet);
+
+		if (ZMQData.status == ZeroMQStatus::HOST && debugVerbose)
+			LogHost("SEND CROSS POINTER");
+
+		SendPacketBroadcast();
 		return true;
 	}
+	return false;
+}
+
+bool Multiplayer::SendTelemetry()
+{
+	for (size_t i = 0; i < telemSchedule.size(); i++)
+	{
+		TelemSchedule* tm = &telemSchedule.at(i);
+
+		if (oapiGetSimTime() < tm->lastSent + tm->freq)
+			continue;
+
+		switch (tm->type)
+		{
+			case Net::e_Telemetry_ecs_cryo:
+				// Get Radiator Flow Control Switch states to determine RAD VLV 1/2
+				int radpwr = conn.GetState("EcsRadiatorsFlowContPwrSwitch");
+
+				flatbuffers::Offset<Net::TelemCryo> cryo = Net::CreateTelemCryo(*builder,
+					saturn->GetMissionTime(),
+					saturn->MissionTimerDisplay.GetHours(),
+					saturn->MissionTimerDisplay.GetMinutes(),
+					saturn->MissionTimerDisplay.GetSeconds(),
+					999.9,
+					saturn->CabinPressSensor.GetValue(),
+					saturn->SuitPressSensor.GetValue(),
+					saturn->SuitCabinDeltaPressSensor.GetValue(),
+					saturn->SuitCompressorDeltaPSensor.GetValue(),
+					saturn->O2SurgeTankPressSensor.GetValue(),
+					999.9,
+					999.9,
+					999.9,
+					saturn->O2SupplyManifPressSensor.GetValue(),
+					saturn->ECSO2FlowO2SupplyManifoldSensor.GetValue(),
+					saturn->SuitTempSensor.GetValue(),
+					saturn->CabinTempSensor.GetValue(),
+					saturn->CO2PartPressSensor.GetValue(),
+					saturn->WasteH2OQtySensor.GetValue(),
+					999.9,
+					saturn->PotH2OQtySensor.GetValue(),
+					999.9,
+					saturn->UrineDumpTempSensor.GetValue(),
+					saturn->WasteH2ODumpTempSensor.GetValue(),
+					saturn->GlycolAccumQtySensor.GetValue(),
+					saturn->GlycolPumpOutPressSensor.GetValue(),
+					saturn->PriRadInTempSensor.GetValue(),
+					saturn->ECSRadOutTempSensor.GetValue(),
+					saturn->PriEvapInletTempSensor.GetValue(),
+					saturn->GlyEvapOutSteamTempSensor.GetValue(),
+					999.9,
+					saturn->GlyEvapOutTempSensor.GetValue(),
+					radpwr == 2 ? 1.0 : 0.0,
+					999.9,
+					saturn->SecGlycolAccumQtySensor.GetValue(),
+					saturn->SecGlyPumpOutPressSensor.GetValue(),
+					saturn->SecRadInTempSensor.GetValue(),
+					saturn->SecRadOutTempSensor.GetValue(),
+					saturn->SecEvapOutSteamPressSensor.GetValue(),
+					999.9,
+					123.4,
+					567.8,
+					saturn->O2Tank1PressSensor.GetValue(),
+					saturn->O2Tank1QuantitySensor.GetValue() * 100,
+					saturn->O2Tank1TempSensor.GetValue(),
+					0.0,
+					saturn->O2Tank2PressSensor.GetValue(),
+					saturn->O2Tank2QuantitySensor.GetValue() * 100,
+					saturn->O2Tank2TempSensor.GetValue(),
+					0.0,
+					saturn->H2Tank1PressSensor.GetValue(),
+					saturn->H2Tank1QuantitySensor.GetValue() * 100,
+					saturn->H2Tank1TempSensor.GetValue(),
+					0.0,
+					saturn->H2Tank2PressSensor.GetValue(),
+					saturn->H2Tank2QuantitySensor.GetValue() * 100,
+					saturn->H2Tank2TempSensor.GetValue(),
+					0.0
+					);
+
+				flatbuffers::Offset<Net::NetPacket> packet = Net::CreateNetPacket(*builder, Net::NetData_TelemCryo, cryo.Union());
+				builder->Finish(packet);
+
+				if (ZMQData.status == ZeroMQStatus::HOST && debugVerbose)
+					LogHost("SEND TELEM:CSM CRYO");
+
+				SendPacketBroadcast();
+				tm->lastSent = oapiGetSimTime();
+				break;
+		}
+	}
+	
 	return false;
 }

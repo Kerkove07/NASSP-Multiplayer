@@ -456,13 +456,6 @@ bool MPConnector::ReceiveMessage(Connector* from, ConnectorMessage& m)
 			}
 			break;
 
-		case MP_PanelConnector::MP_PANEL_LANDED:
-			if (pMP)
-			{
-				pMP->SendLanded(m.val1.bValue);
-			}
-			break;
-
 		case MP_PanelConnector::MP_PANEL_RADAR_CHANGED:
 			if (pMP)
 			{

@@ -37,6 +37,10 @@ _$*
 core
 *.core
 
+# Multiplayer Ignores
+*.dll
+CMakeLists.txt
+
 # Project ignores (converted from .cvsignore files)
 !/Config
 /Config/*

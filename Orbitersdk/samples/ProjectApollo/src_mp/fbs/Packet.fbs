@@ -1,0 +1,223 @@
+/*
+* Modifications and additions for NASSP Multiplayer (unofficial fork):
+* FLATBUFFER SCHEMA DEFINITION (MULTIPLAYER)
+* Copyright (c) 2026 Cody Kerkove
+*
+* SPDX-License-Identifier: GPL-2.0-or-later
+*/
+
+namespace Net;
+
+//attribute "broadcast";
+
+// DATATYPES
+struct Vec3 {
+    x:double;
+    y:double;
+    z:double;
+}
+
+struct Mat3 {
+    m11:double;
+    m12:double;
+    m13:double;
+    m21:double;
+    m22:double;
+    m23:double;
+    m31:double;
+    m32:double;
+    m33:double;
+}
+
+// ENUMS
+enum e_HandController:byte {
+    rhc,
+    thc,
+    aca,
+    ttca
+}
+
+enum e_Telemetry:byte {
+    ecs_cryo
+}
+
+// TABLE DEFS
+table Chat {
+    from:string;
+    to:string;
+    message:string;
+}
+
+table Switch {
+    simt:double;
+    vessel:string;
+    name:string;
+    state:int;
+    guard:int;
+    hold:int;
+}
+
+table DskyLight {
+    dsky:string;
+    name:string;
+    state:int;
+}
+
+table DskyRegister {
+    dsky:string;
+    name:string;
+    state:string;
+}
+
+table MJD {
+    mjd:double;
+}
+
+table ToggleSeats {
+    state: bool;
+}
+
+table FDAI {
+    type:int;
+    value:Vec3;
+}
+
+table StateVector {
+    simt:double;
+    vessel:string;
+    rbody:string;
+    pos:Vec3;
+    vel:Vec3;
+    rot:Mat3;
+    avel:Vec3;
+    tvec:Vec3;
+}
+
+table TimeAccel {
+    time_acc:double;
+}
+
+table HandController {
+    type:e_HandController;
+    value:Vec3;
+}
+
+table Thruster {
+    thruster:string;
+    index:int;
+    value:double;
+}
+
+table Radar {
+    range:double;
+    rate:double;
+    light:double;
+}
+
+table XPointer {
+    left:Vec3;
+    right:Vec3;
+}
+
+table Ack {
+    ack:string = "ACK";
+}
+
+// TELEMETRY
+table TelemReq {
+    type:e_Telemetry;
+    freq:float = 1;
+}
+
+table TelemCryo {
+    // Life Support
+    met:float;
+    met_h:int;
+    met_m:int;
+    met_sec:int;
+    lm_cabin_p:float;
+    cabin_p:float;
+    suit_p:float;
+    suit_dp:float;
+    comp_dp:float;
+    surge_p:float;
+    surge_qty:float;
+    tk1_cap_dp:float;
+    tk2_cap_dp:float;
+    o2_man_p:float;
+    o2_flow:float;
+    suit_t:float;
+    cabit_t:float;
+    co2_pp:float;
+    // H2O
+    waste_pct:float;
+    waste_lb:float;
+    h2o_pct:float;
+    h2o_lb:float;
+    urine_noz_t:float;
+    h2o_noz_t:float;
+    // Primary Coolant
+    pri_accum_pct:float;
+    pri_pump_p:float;
+    pri_rad_in_t:float;
+    pri_rad_out_t:float;
+    pri_evap_in_t:float;
+    pri_steam_t:float;
+    pri_steam_p:float;
+    pri_evap_out_t:float;
+    rad_vlv_12:float;
+    gly_flow:float;
+    // Secondary Coolant
+    sec_accum_pct:float;
+    sec_pump_p:float;
+    sec_rad_in_t:float;
+    sec_rad_out_t:float;
+    sec_steam_p:float;
+    sec_evap_out_t:float;
+    h2o_res_p:float;
+    fc_curr_amps:float;
+    // Cryo
+    o21_psia:float;
+    o21_pct:float;
+    o21_t:float;
+    o21_lbs:float;
+    o22_psia:float;
+    o22_pct:float;
+    o22_t:float;
+    o22_lbs:float;
+    h21_psia:float;
+    h21_pct:float;
+    h21_t:float;
+    h21_lbs:float;
+    h22_psia:float;
+    h22_pct:float;
+    h22_t:float;
+    h22_lbs:float;
+}
+
+// PACKET PAYLOAD
+union NetData {
+    Chat,
+    Switch,
+    DskyLight,
+    DskyRegister,
+    MJD,
+    ToggleSeats,
+    FDAI,
+    StateVector,
+    TimeAccel,
+    HandController,
+    Thruster,
+    Radar,
+    XPointer,
+    Ack,
+    TelemReq,
+    TelemCryo
+}
+
+// NET PACKET
+table NetPacket {
+    data:NetData;
+}
+
+root_type NetPacket;

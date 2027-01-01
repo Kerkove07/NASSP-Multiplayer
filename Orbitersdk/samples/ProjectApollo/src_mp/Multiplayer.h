@@ -41,8 +41,9 @@
 #include "MPconnector.h"
 #include "MPDskyConnector.h"
 
-#include <map>
+#include "Packet_generated.h"
 
+#include <map>
 
 class Saturn;
 class LEM;
@@ -63,7 +64,7 @@ public:
 		std::string rbody;
 		VECTOR3 pos;
 		VECTOR3 vel;
-		VECTOR3 apos;
+		MATRIX3 rot;
 		VECTOR3 avel;
 		VECTOR3 tvec;
 		double mjd;
@@ -87,35 +88,31 @@ public:
 	void UpdatePost(double simt, double simdt, double mjd);
 
 	// Messaging
-	void Broadcast(const char* message);
+	void Broadcast(uint8_t* buf, size_t size);
 	bool ReceiveBroadcast();
 	
-	bool SendExplicit(const char* message);
+	bool SendExplicit(uint8_t* buf, size_t size);
 	bool ReceiveExplicit();
 	
-	const char* getReceivedMessage() { return recvBuffer; }
 	double getSentMb() { return sentBytes / 1024.0 / 1024.0; }
 	
 	// Message Handling
-	void HandleASCIIMessage();
-	void HandleChatMessage(const char* message);
-	void HandleSwitchMessage(const char* message);
-	void HandleDskyLightMessage(const char* message);
-	void HandleDskyRegMessage(const char* message);
-	void HandleMJDMessage(const char* message);
-	void HandleSeatMessage(const char* message);
-	void HandleFdaiMessage(const char* message);
-	void HandleStateVectorMessage(const char* message);
-	void HandleTimeAccelMessage(const char* message);
-	void HandleRhcMessage(const char* message);
-	void HandleThcMessage(const char* message);
-	void HandleAcaMessage(const char* message);
-	void HandleTtcaMessage(const char* message);
-	void HandleRCSSoundMessage(const char* message);
-	void HandleThrusterMessage(const char* message);
-	void HandleLandedMessage(const char* message);
-	void HandleRadarMessage(const char* message);
-	void HandleCrossPointerMessage(const char* message);
+	void HandleMessage();
+	void HandleChatMessage(const Net::Chat* chat);
+	void HandleSwitchMessage(const Net::Switch* sw);
+	void HandleDskyLightMessage(const Net::DskyLight* light);
+	void HandleDskyRegMessage(const Net::DskyRegister* reg);
+	void HandleMJDMessage(const Net::MJD* mjd);
+	void HandleSeatMessage(const Net::ToggleSeats* seat);
+	void HandleFdaiMessage(const Net::FDAI* fai);
+	void HandleStateVectorMessage(const Net::StateVector* sv);
+	void HandleTimeAccelMessage(const Net::TimeAccel* ta);
+	void HandleHandCtrlMessage(const Net::HandController* hc);
+	void HandleThrusterMessage(const Net::Thruster* th);
+	void HandleRadarMessage(const Net::Radar* rad);
+	void HandleCrossPointerMessage(const Net::XPointer* xp);
+	// Telemetry Message Handling
+	void HandleTelemReq(const Net::TelemReq* tr);
 
 	// Deinitialization
 	void Disconnect();
@@ -132,12 +129,13 @@ public:
 	const char* getPORT();
 
 	// Senders
+	bool SendPacketBroadcast();
+	bool SendPacketExplicit();
 	bool SendChat(const char* message);
 	bool SendSwitch(const char* vessel, const char* name, int state, bool guard, bool hold);
 	bool SendDskyLight(const char* dsky, const char* name, bool state);
 	bool SendDskyReg(const char* dsky, const char* name, const char* state);
 	bool SendMJD();
-	bool SendTimeSyncReq();
 	bool SendToggleSeats(bool bYN);
 	bool SendFDAI(int type, VECTOR3 fdai);
 	bool SendStateVector(const char* craft);
@@ -146,11 +144,11 @@ public:
 	bool SendThc(VECTOR3 thc);
 	bool SendAca(VECTOR3 aca);
 	bool SendTtca(VECTOR3 ttca);
-	bool SendRCSSound(bool sound, bool sustain);
 	bool SendThruster(const char* name, int index, double value);
-	bool SendLanded(bool state);
 	bool SendRadar(double range, double rate, double light);
 	bool SendCrossPointer(VECTOR3 left, VECTOR3 right);
+	// Telemetry Senders
+	bool SendTelemetry();
 
 	// MFD Callback Registration
 	void RegisterChatMessageCllbk(Callback callback) { onChatMessage = callback; }
@@ -181,6 +179,8 @@ private:
 
 		Multiplayer::ZeroMQStatus status;
 
+		std::vector<std::string> clients;
+
 		bool useLAN;
 	} ZMQData;
 
@@ -188,11 +188,13 @@ private:
 	int port;
 
 	// ZeroMQ Data
-	char recvBuffer[512];
-	char lastSent[512];
+	std::vector<zmq::message_t> messages;
 	long sentBytes = 0;
 	
 	double TimeOfSyncRequest = 1e100;
+
+	// Flatbuffers
+	flatbuffers::FlatBufferBuilder* builder;
 	
 	// Switch Sync
 	double lastSendSwitchSimt;
@@ -232,10 +234,13 @@ private:
 	double SIVBSepTime = 0.0;
 	double SIVBSepDuration = 5.0;
 	bool SIVBSeparated = false;
+	bool SIVBSepResync = false;
 
 	// Switch Debounce
 	std::string lastSwitch;
 	int lastSwitchState;
+	std::string lastRecvSwitch;
+	double lastSwitchBlockTime;
 
 	// MFD Callbacks
 	Callback onChatMessage;
@@ -266,6 +271,24 @@ private:
 	FILEHANDLE mpLogFileHost;
 	void  LogClient(const char* message);
 	void  LogHost(const char* message);
+	bool debugVerbose;
+
+	// FLATBUFFER HELPERS
+	VECTOR3 Vec3_To_VECTOR3(const Net::Vec3* vec3);
+	Net::Vec3 VECTOR3_To_Vec3(VECTOR3 vector3);
+	MATRIX3 Mat3_To_MATRIX3(const Net::Mat3* mat3);
+	Net::Mat3 MATRIX3_To_Mat3(MATRIX3 matrix3);
+
+	// TELEMETRY SCHEDULING
+	typedef struct TelemSchedule
+	{
+		Net::e_Telemetry type;
+		float freq;
+		double lastSent;
+	};
+	
+	std::vector<TelemSchedule> telemSchedule;
+
 };
 
 #endif

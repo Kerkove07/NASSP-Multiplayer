@@ -3766,7 +3766,7 @@ void LEM::SyncFDAI(double simt, double simdt)
 	// HOST
 	if (!MPToPanelConnector.getIsClient())
 	{
-		bool syncOK = simt >= MPToPanelConnector.lastFdaiSync + 0.25 ? true : false;
+		bool syncOK = oapiGetSimTime() >= MPToPanelConnector.lastFdaiSync + 0.25 ? true : false;
 
 
 		if (syncOK)
@@ -3821,8 +3821,6 @@ void LEM::SyncFDAI(double simt, double simdt)
 
 			MPToPanelConnector.SendMessage(cm);
 
-			MPToPanelConnector.lastFdaiSync = oapiGetSimTime();
-
 			// Sync FDAI2 Rates
 			MPToPanelConnector.FDAI2_Rates = fdaiRight.GetRates();
 
@@ -3846,6 +3844,8 @@ void LEM::SyncFDAI(double simt, double simdt)
 			cm.val4.dValue = MPToPanelConnector.FDAI2_Errors.z;
 
 			MPToPanelConnector.SendMessage(cm);
+
+			MPToPanelConnector.lastFdaiSync = oapiGetSimTime();
 		}
 	}
 

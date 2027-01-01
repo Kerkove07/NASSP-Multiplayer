@@ -351,14 +351,7 @@ void MultiplayerMFD::menuChat()
 
 void MultiplayerMFD::menuSync()
 {
-	if (g_Multiplayer->isHost())
-	{
-		g_Multiplayer->SendMJD();
-	}
-	else
-	{
-		g_Multiplayer->SendTimeSyncReq();
-	}
+	g_Multiplayer->SendMJD();
 }
 
 

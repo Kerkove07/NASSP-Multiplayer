@@ -1,0 +1,148 @@
+THIRD-PARTY NOTICES
+===================
+
+NASSP Multiplayer is an unofficial fork of Project Apollo - NASSP. It is not
+affiliated with or endorsed by the NASSP project.
+
+The original NASSP code and the multiplayer additions in this project are
+licensed under the GNU General Public License, version 2 or (at your option)
+any later version (GPL-2.0-or-later). See the NASSP-LICENSE file.
+
+This project also includes or builds against the third-party components
+listed below. Each component remains under its own license, which is stated
+in its section. Nothing in this file changes the license of any component.
+
+
+-------------------------------------------------------------------------
+1. Project Apollo - NASSP
+-------------------------------------------------------------------------
+Source:     https://github.com/rcflyinghokie/NASSP
+Base:       NASSP-V9.0-Orbiter2024-453 (commit 4cc790d7f7b8f9fd68250858fc42ba16b338ac21)
+License:    GNU General Public License, version 2 or later
+
+Modified files carry the original NASSP header followed by a notice of the
+multiplayer modifications. Files written for this project carry their own
+copyright line and the GPL-2.0-or-later identifier.
+
+Full license text: see NASSP-LICENSE in the root of this distribution.
+
+
+-------------------------------------------------------------------------
+2. yaAGC
+-------------------------------------------------------------------------
+Source:    https://github.com/virtualagc/virtualagc
+License:    MIT
+Copyright 2003-2005,2009,2016 Ronald S. Burkey <info@sandroid.org>
+
+yaAGC is free software; you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation; either version 2 of the License, or
+  (at your option) any later version.
+
+  yaAGC is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with yaAGC; if not, write to the Free Software
+  Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+  
+  In addition, as a special exception, Ronald S. Burkey gives permission to
+  link the code of this program with the Orbiter SDK library (or with 
+  modified versions of the Orbiter SDK library that use the same license as 
+  the Orbiter SDK library), and distribute linked combinations including 
+  the two. You must obey the GNU General Public License in all respects for 
+  all of the code used other than the Orbiter SDK library. If you modify 
+  this file, you may extend this exception to your version of the file, 
+  but you are not obligated to do so. If you do not wish to do so, delete 
+  this exception statement from your version. 
+
+
+-------------------------------------------------------------------------
+3. ZeroMQ (libzmq) 4.3.5, statically linked
+-------------------------------------------------------------------------
+Source:     https://github.com/zeromq/libzmq/releases/tag/v435
+License:    Mozilla Public License, version 2.0 (MPL-2.0)
+Copyright (c) 2007-2014 iMatix Corporation
+Copyright (c) 2009-2011 250bpm s.r.o.
+Copyright (c) 2010-2011 Miru Limited
+Copyright (c) 2011 VMware, Inc.
+Copyright (c) 2012 Spotify AB
+Copyright (c) 2013 Ericsson AB
+Copyright (c) 2014 AppDynamics Inc.
+Copyright (c) 2015 Google, Inc.
+Copyright (c) 2015-2016 Brocade Communications Systems Inc.
+Used as:    Statically linked into ProjectApolloMultiplayer.dll
+Modified:   No.
+
+libzmq is combined with GPL-2.0-or-later code in ProjectApolloMultiplayer.dll as a
+"Larger Work" under section 3.3 of the MPL-2.0. GPL-2.0-or-later is a
+named Secondary License in the MPL-2.0. The libzmq portions remain
+available under the MPL-2.0.
+
+The complete corresponding source code for the libzmq version used in this
+distribution is available at the Source URL above.
+
+Full license text: see ZEROMQ-LICENSE.txt, or
+https://www.mozilla.org/MPL/2.0/
+
+
+-------------------------------------------------------------------------
+4. cppzmq 4.11.0   
+-------------------------------------------------------------------------
+Source:     https://github.com/zeromq/cppzmq
+License:    MIT
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to
+deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
+
+
+-------------------------------------------------------------------------
+5. Orbiter Space Flight Simulator and Orbiter SDK
+-------------------------------------------------------------------------
+Source:     https://github.com/orbitersim/orbiter
+License:    See LICENSE file in root folder
+Copyright:  Copyright (c) 2000-2021 Martin Schweiger
+
+This project is an add-on for Orbiter and builds against the Orbiter SDK.
+Orbiter itself is not distributed with this project and must be installed
+separately.
+
+-------------------------------------------------------------------------
+6. FlatBuffers
+-------------------------------------------------------------------------
+Source:     https://github.com/google/flatbuffers
+License:    Apache License, Version 2.0 (Apache-2.0)
+Copyright:  Copyright 2014 Google Inc. All rights reserved.
+Used as:    Header-only serialization library and generated code
+            for network packets in ProjectApolloMultiplayer.dll.
+Modified:   No.
+
+FlatBuffers is used for binary serialization of network packets in
+ProjectApolloMultiplayer.dll.
+
+The FlatBuffers source code and generated code are distributed under
+the Apache License, Version 2.0. The FlatBuffers portions remain
+available under the Apache License, Version 2.0.
+
+The complete corresponding source code for the FlatBuffers version
+used in this distribution is available at the Source URL above.
+
+Full license text: see FLATBUFFERS-LICENSE.txt, or
+https://www.apache.org/licenses/LICENSE-2.0
