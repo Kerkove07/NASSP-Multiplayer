@@ -69,6 +69,7 @@
 #include "LVDC.h"
 #include "iu.h"
 #include "Mission.h"
+#include "Autosave.h"
 
 #include "eva.h"
 
@@ -586,7 +587,8 @@ Saturn::Saturn(OBJHANDLE hObj, int fmodel) : ProjectApolloConnectorVessel (hObj,
 	DockProbeTempSensor("Docking-Probe-Temp-Sensor", -100.0, 300.0),
 	vesim(&cbCSMVesim, this),
 	CueCards(vcidx, this, 17),
-	Failures(this)
+	Failures(this),
+	pCore(gcGetCoreInterface())
 #pragma warning ( pop ) // disable:4355
 
 {	
@@ -645,6 +647,7 @@ Saturn::~Saturn()
 
 	ReleaseSurfaces();
 	ReleaseSurfacesVC();
+	ReleaseCustomCamera();
 
 	if (sivb)
 	{
@@ -804,7 +807,7 @@ void Saturn::initSaturn()
 	NextMissionEventTime = 0;
 
 	//
-	// No point trying to destroy things if we haven't launched.
+	// No point trying to destroy things if we haven't launched... unless we had a pad abort
 	//
 
 	NextDestroyCheckTime = 0;
@@ -1191,6 +1194,7 @@ void Saturn::initSaturn()
 	smidx = -1;
 	cmvccuecardsarrowsidx = -1;
 	hcmPointingArrowidx = -1;
+	hCMVCOpticsidx = -1;
 
 	vcmesh = NULL;
 	vis = NULL;
@@ -1613,8 +1617,9 @@ void Saturn::clbkPreStep(double simt, double simdt, double mjd)
 	TRACE(buffer);
 
 	SetAnimations(simdt);
+	if (viewpos == SATVIEW_OPTICS_SXT || viewpos == SATVIEW_OPTICS_SCT)	optics.UpdateCMVCOptics();
 //	UpdatePointingArrow();
-//	InitFDAICustomCamera();
+//	UpdateOpticsCustomCam();
 
 	//
 	// We die horribly if you set 100x or higher acceleration during launch.
@@ -1680,6 +1685,9 @@ void Saturn::clbkPreStep(double simt, double simdt, double mjd)
 
 	if (cmpeva)UpdateEVA(); //if cmp eva active (vessel created), enables EVA Timestep
 
+	// Autosave (checks focus internally, reads config from file)
+	NASSPAutosave::Update(GetHandle(), GetName(), pMission->GetMissionName().c_str(), MissionTime);
+
 	sprintf(buffer, "End time(0) %lld", time(0)); 
 	TRACE(buffer);
 
@@ -1704,6 +1712,9 @@ void Saturn::clbkPostStep(double simt, double simdt, double mjd)
 	TRACESETUP("Saturn::clbkPostStep");
 	sprintf(buffer, "MissionTime %f, simt %f, simdt %f, time(0) %lld", MissionTime, simt, simdt, time(0));
 	TRACE(buffer);
+
+	// Set the docking target for VC or 2D
+	SetCMdocktgtMesh();
 
 	if (debugConnected == false)
 	{
@@ -3283,6 +3294,12 @@ void Saturn::SetStage(int s)
 	case CM_STAGE:
 		eventControl.CM_SM_SEPARATION_DONE = MissionTime;
 		break;
+	}
+
+	// Start doing checks if obsolete stages should be deleted in the case of a pad abort
+	if (NextDestroyCheckTime == 0.0 && stage >= CM_STAGE)
+	{
+		NextDestroyCheckTime = SimulatedTime;
 	}
 
 	//

@@ -46,6 +46,7 @@ See http://nassp.sourceforge.net/license/ for more details.
 #include "mcc.h"
 #include "rtcc.h"
 #include "nassputils.h"
+#include "../src_rtccmfd/EphemProg.h"
 
 using namespace nassp;
 
@@ -1812,6 +1813,7 @@ RTCC::RTCC() :
 	SplashLongitude = 0.0;
 	DeltaV_LVLH = _V(0.0, 0.0, 0.0);
 	calcParams.EI = 0.0;
+	calcParams.LOI = 0.0;
 	calcParams.TEI = 0.0;
 	calcParams.TLI = 0.0;
 	calcParams.LOI = 0.0;
@@ -4671,14 +4673,12 @@ MATRIX3 RTCC::REFSMMATCalc(REFSMMATOpt *opt)
 	}
 	else if (opt->REFSMMATopt == 6)
 	{
-		double MoonPos[12];
 		VECTOR3 R_ME;
 
 		CELBODY *cMoon = oapiGetCelbodyInterface(hMoon);
 
-		cMoon->clbkEphemeris(opt->REFSMMATTime, EPHEM_TRUEPOS, MoonPos);
-
-		R_ME = -_V(MoonPos[0], MoonPos[1], MoonPos[2]);
+		EphemProg::agcCelBody_LH(cMoon, opt->REFSMMATTime, EPHEM_TRUEPOS, &R_ME, NULL);
+		R_ME = -R_ME;
 
 		UX = unit(crossp(_V(0.0, 1.0, 0.0), unit(R_ME)));
 		//UX = mul(Rot, _V(UX.x, UX.z, UX.y));
@@ -10327,6 +10327,10 @@ bool RTCC::DockingInitiationProcessor(DKIOpt opt)
 
 	PZDKIT.UpdatingIndicator = true;
 	PZDKIT.NumSolutions = 0;
+	PZDKIT.CSMSTAID = opt.CSMSTAID;
+	PZDKIT.CSM_GMTV = opt.sv_CSM.GMT;
+	PZDKIT.LM_GMTV = opt.sv_LM.GMT;
+	PZDKIT.LMSTAID = opt.LMSTAID;
 	for (i = 0; i < 7; i++)
 	{
 		PZDKIT.Block[i].PlanStatus = 0; //Invalidate all solutions
@@ -11125,6 +11129,77 @@ void RTCC::PCHAPE(double R1, double R2, double R3, double U1, double U2, double 
 	XR = abs(XR);
 	RAP = RR + XR;
 	RPE = RR - XR;
+}
+
+int RTCC::PMMMLC(int chaser, VehicleDataBlock& sv_chaser, std::string& ChaserStaID, VehicleDataBlock& sv_target, std::string& TargetStaID)
+{
+	// Use MED K10 to get the vehicle data blocks for chaser and target for the DKI
+
+	MissionPlanTable* mpt_chaser, *mpt_target;
+	double t_man_chaser, t_man_target, T, t_fetch;
+
+	mpt_chaser = GetMPTPointer(chaser);
+	mpt_target = GetMPTPointer(4 - chaser);
+
+	// Get time of last frozen chaser maneuver
+	if (mpt_chaser->LastFrozenManeuver == 0)
+	{
+		t_man_chaser = 0.0;
+	}
+	else
+	{
+		t_man_chaser = mpt_chaser->mantable[mpt_chaser->LastFrozenManeuver - 1].GMT_BO;
+	}
+	// Get time of last frozen target maneuver
+	if (mpt_target->LastFrozenManeuver == 0)
+	{
+		t_man_target = 0.0;
+	}
+	else
+	{
+		t_man_target = mpt_target->mantable[mpt_target->LastFrozenManeuver - 1].GMT_BO;
+	}
+
+	// Fetch time
+	if (med_k10.MLDTime == 0.0)
+	{
+		T = RTCCPresentTimeGMT();
+	}
+	else
+	{
+		T = GMTfromGET(med_k10.MLDTime);
+	}
+
+	// Fetch time before frozen maneuver time?
+	if (T < t_man_chaser)
+	{
+		PMXSPT("PMMMLC", 75);
+		return 1;
+	}
+	// Set fetch time
+	t_fetch = T;
+
+	// Get chaser elements
+	if (PMSVEC(chaser, true, t_fetch, med_k10.ChaserVectorID, sv_chaser, ChaserStaID))
+	{
+		// PMSVEC writes its own error message
+		return 1;
+	}
+
+	// Fetch time not before last frozen target maneuver
+	if (t_fetch < t_man_target)
+	{
+		t_fetch = t_man_target;
+	}
+
+	// Get chaser elements
+	if (PMSVEC(chaser, false, t_fetch, med_k10.TargetVectorID, sv_target, TargetStaID))
+	{
+		// PMSVEC writes its own error message
+		return 1;
+	}
+
+	return 0;
 }
 
 void RTCC::PCMVMR(AEGDataBlock &CHASER, AEGDataBlock &TARGET, double DELVX, double DELVY, double DELVZ, double mu, double &Pitch, double &Yaw, int I)
@@ -18427,10 +18502,16 @@ void RTCC::PMMFUD(int veh, unsigned man, int action, std::string StationID)
 {
 	bool tupind = false;
 	MissionPlanTable *mpt = GetMPTPointer(veh);
+	MPTManeuver* mptman = NULL;
+	PMMSPTInput pmmsptin;
+	int err;
+	unsigned i;
+	bool isRefreeze;
+	EphemerisData sv_out;
 
 	if (man > mpt->ManeuverNum)
 	{
-		//Error 40
+		// Error 40: Maneuver does not exist
 		PMXSPT("PMMFUD", 40);
 		return;
 	}
@@ -18536,50 +18617,187 @@ void RTCC::PMMFUD(int veh, unsigned man, int action, std::string StationID)
 			return;
 		}
 		//Determine 1st maneuver to be frozen
-		unsigned i = mpt->LastExecutedManeuver + 1;
+		i = mpt->LastExecutedManeuver + 1;
+
+		// Type of vector for freeze?
 		if (StationID != "")
 		{
+			// Useable Vector Table
 			goto RTCC_PMMFUD_9_1;
 		}
-		//Set trajectory number negative
+		// Ephemeris
+		
+		// Set trajectory number negative
 		mpt->CommonBlock.TUP = -abs(mpt->CommonBlock.TUP);
 
-		do
+	RTCC_PMMFUD_5_2:
+		// Is this a TLI maneuver?
+		if (mpt->mantable[i - 1].AttitudeCode == RTCC_ATTITUDE_SIVB_IGM)
 		{
-			if (mpt->mantable[i - 1].AttitudeCode == RTCC_ATTITUDE_SIVB_IGM)
+			// Yes
+			goto RTCC_PMMFUD_8_1;
+		}
+		// No
+		// Move in descriptive block of maneuver to be frozen
+		mptman = &mpt->mantable[i - 1];
+		isRefreeze = mptman->FrozenManeuverInd;
+
+		// Store vector at GMTBB as frozen maneuver vector
+		mptman->FrozenManeuverVector.GMT = mptman->GMTMAN;
+		mptman->FrozenManeuverVector.R = mptman->R_1;
+		mptman->FrozenManeuverVector.V = mptman->V_1;
+		mptman->FrozenManeuverVector.RBI = mptman->RefBodyInd;
+	RTCC_PMMFUD_6_2:
+		// Attitude code?
+		if (mptman->AttitudeCode < 3)
+		{
+			// Inertial or manual
+			goto RTCC_PMMFUD_7_2;
+		}
+		else if (mptman->AttitudeCode == 3)
+		{
+			// Lambert
+			// Is this a re-freeze or a freeze on a VPS vector?
+			if (isRefreeze || StationID != "")
 			{
-				//Is this a re-freeze?
-				if (mpt->mantable[i - 1].FrozenManeuverInd)
-				{
-					//Is the TLI maneuver iterable?
-					if (mpt->mantable[i - 1].Word78i[1] != 0)
-					{
-
-					}
-					else
-					{
-
-					}
-				}
+				goto RTCC_PMMFUD_7_1;
 			}
 			else
 			{
-				mpt->mantable[i - 1].FrozenManeuverVector.GMT = mpt->mantable[i - 1].GMTMAN;
-				mpt->mantable[i - 1].FrozenManeuverVector.R = mpt->mantable[i - 1].R_1;
-				mpt->mantable[i - 1].FrozenManeuverVector.V = mpt->mantable[i - 1].V_1;
-				mpt->mantable[i - 1].FrozenManeuverVector.RBI = mpt->mantable[i - 1].RefBodyInd;
+				goto RTCC_PMMFUD_7_2;
 			}
-			//External DV
-			if (mpt->mantable[i - 1].AttitudeCode >= 4 && mpt->mantable[i - 1].AttitudeCode <= 5)
-			{
-				mpt->mantable[i - 1].Word67i[0] = 0;
-			}
-			mpt->mantable[i - 1].FrozenManeuverInd = true;
+		}
+		else if (mptman->AttitudeCode > 5)
+		{
+			// Ascent or Descent (?)
+			goto RTCC_PMMFUD_7_1;
+		}
+		// External DV (PGNS or AGS)
+		// Set External DV indicator to 0 (inertial)
+		mptman->Word67i[0] = 0;
+		if (mptman->AttitudeCode == 5)
+		{
+			// AGS
+			// Is this a re-freeze or a freeze on a VPS vector?
+			// TBD
+		}
+		// TBD: Zero out AGS backup parameters
+		// TBD: EMSMISS: Move frozen vector (free-flight) to GMTI
+		// Is this a re-freeze or a freeze on a VPS vector?
+		if (isRefreeze || StationID != "")
+		{
+			// Yes
+			// TBD: PIEXDV: Rotate External DV display and command to inertial
+		}
+		else
+		{
+			// No
+			goto RTCC_PMMFUD_7_2;
+		}
+	RTCC_PMMFUD_7_1:
+		// Set trajectory update indicator to yes
+		tupind = true;
+	RTCC_PMMFUD_7_2:
+		// Set freeze flag to show maneuver frozen
+		mptman->FrozenManeuverInd = true;
+		// Store ID and time of frozen anchor vector
+		if (StationID != "")
+		{
+			mptman->StationIDFrozen = StationID;
+		}
+		else
+		{
+			mptman->StationIDFrozen = mpt->StationID;
+		}
+		mptman->GMTFrozen = mptman->FrozenManeuverVector.GMT;
+	RTCC_PMMFUD_7_3:
+		// Have all required maneuvers been frozen?
+		if (i < mpt->ManeuverNum)
+		{
+			// No
+			
+			// TBD: flowchart did not have this
 			i++;
-		} while (i <= man);
 
-		PMSVCT(8, veh);
-
+			// Type of vector used for freeze?
+			if (StationID != "")
+			{
+				goto RTCC_PMMFUD_10_1;
+			}
+			else
+			{
+				goto RTCC_PMMFUD_5_2;
+			}
+		}
+	// RTCC_PMMFUD_7_4:
+		// Is this a re-freeze?
+		if (isRefreeze == false)
+		{
+			// No
+			// Store new number of last frozen maneuver
+			mpt->LastFrozenManeuver = i;
+		}
+		// Is a trajectory update needed?
+		if (tupind)
+		{
+			// Yes
+			goto RTCC_PMMFUD_10_2;
+		}
+		// No
+		// Set trajectory update number positive
+		mpt->CommonBlock.TUP = abs(mpt->CommonBlock.TUP);
+		// Display updates
+		EMSNAP(veh, 2);
+		return;
+	RTCC_PMMFUD_8_1:
+		// TLI
+		// Is this a re-freeze?
+		if (mpt->mantable[i - 1].FrozenManeuverInd)
+		{
+			// Yes
+			// Is this TLI maneuver iterable?
+			if (mpt->mantable[i - 1].Word78i[1] != 0)
+			{
+				// Yes
+				goto RTCC_PMMFUD_8_A;
+			}
+			else
+			{
+				// Set trajectory update indicator to yes
+				tupind = true;
+			}
+		}
+		// Move in descriptive block of TLI maneuver
+		mptman = &mpt->mantable[i - 1];
+		// Set current TLI indicator to 0
+		mptman->Word78i[0] = 0;
+		// Store vector at GMTBB as frozen maneuver vector
+		mptman->FrozenManeuverVector.GMT = mptman->GMTMAN;
+		mptman->FrozenManeuverVector.R = mptman->R_1;
+		mptman->FrozenManeuverVector.V = mptman->V_1;
+		mptman->FrozenManeuverVector.RBI = mptman->RefBodyInd;
+		goto RTCC_PMMFUD_7_2;
+	RTCC_PMMFUD_8_A:
+		// Store current ephemeris vector and anchor vector station ID and time for PMMSPT
+		pmmsptin.GMT = mptman->FrozenManeuverVector.GMT;
+		pmmsptin.R = mptman->FrozenManeuverVector.R;
+		pmmsptin.V = mptman->FrozenManeuverVector.V;
+		pmmsptin.StationID = mptman->StationIDFrozen;
+	RTCC_PMMFUD_8_2:
+		// Call PMMSPT
+		pmmsptin.QUEID = 33;
+		pmmsptin.Table = veh;
+		pmmsptin.mpt = mpt;
+		pmmsptin.CurMan = mptman;
+		if (err = PMMSPT(pmmsptin))
+		{
+			// Error?
+			PMXSPT("PMMSPT", err);
+			return;
+		}
+		// Set trajectory update indicator to yes
+		tupind = true;
+		goto RTCC_PMMFUD_7_3;
 	RTCC_PMMFUD_9_1:
 		//Is an evaluation vector being requested?
 		if (StationID.length() >= 4 && StationID[3] == 'E')
@@ -18588,8 +18806,7 @@ void RTCC::PMMFUD(int veh, unsigned man, int action, std::string StationID)
 			PMXSPT("PMMFUD", 41);
 			return;
 		}
-		EphemerisData sv_out;
-		int err = BMSVPSVectorFetch(StationID, sv_out);
+		err = BMSVPSVectorFetch(StationID, sv_out);
 		//Error?
 		if (err)
 		{
@@ -18610,63 +18827,86 @@ void RTCC::PMMFUD(int veh, unsigned man, int action, std::string StationID)
 		//TBD
 		//Set trajectory number negative
 		mpt->CommonBlock.TUP = -abs(mpt->CommonBlock.TUP);
-
-		//Move anchor vector to GMTBB
-		EMSMISSInputTable intab;
-
-		intab.AnchorVector = sv_out;
-
-		EMSMISS(&intab);
-		//TBD
+	RTCC_PMMFUD_10_1:
+		// TBD: EMSMISS: Move anchor vector to GMTBB
+		// TBD: Is next maneuver to be frozen a TLI?
+		if (false)
+		{
+			// TBD: Is the TLI maneuver iterable?
+			if (mpt->mantable[i - 1].Word78i[1] != 0)
+			{
+				// Yes
+				goto RTCC_PMMFUD_8_2;
+			}
+		}
+		// Move in descriptive block of maneuver to be frozen
+		mptman = &mpt->mantable[i - 1];
+		// TBD: State vector moved to GMTBB as frozen maneuver vector and set freeze flag to show maneuver frozen
+		goto RTCC_PMMFUD_6_2;
+	RTCC_PMMFUD_10_2:
+		// Set trajectory update number negative
+		mpt->CommonBlock.TUP = -abs(mpt->CommonBlock.TUP);
+		// Queue trajectory update
+		PMSVCT(8, veh);
 	}
 	//Unfreeze
 	else
 	{
-		//Maneuver executed?
+		// Maneuver executed?
 		if (man <= mpt->LastExecutedManeuver)
 		{
-			//Error 46
+			// Error 46
 			PMXSPT("PMMFUD", 46);
 			return;
 		}
-		//Maneuver frozen?
+		// Maneuver frozen?
 		if (mpt->mantable[man - 1].FrozenManeuverInd == false)
 		{
-			//Error 45
+			// Error 45
 			PMXSPT("PMMFUD", 45);
 			return;
 		}
-		//Decrement input number by 1 and store as number of last frozen maneuver in MPT
+		// Decrement input number by 1 and store as number of last frozen maneuver in MPT
 		mpt->LastFrozenManeuver = man - 1;
-		
+		// Set trajectory update number negative
 		mpt->CommonBlock.TUP = -abs(mpt->CommonBlock.TUP);
-		unsigned curman = man;
-		while (curman <= mpt->ManeuverNum)
+		i = man;
+	RTCC_PMMFUD_3_2:
+		// Move in descriptive block of maneuver to be unfrozen
+		mptman = &mpt->mantable[i - 1];
+		// Is this the TLI maneuver?
+		if (mptman->AttitudeCode == RTCC_ATTITUDE_SIVB_IGM)
 		{
-			//Is this the TLI maneuver?
-			if (mpt->mantable[curman - 1].AttitudeCode == RTCC_ATTITUDE_SIVB_IGM)
-			{
-				mpt->mantable[curman - 1].Word78i[0] = mpt->mantable[curman - 1].Word78i[1];
-				tupind = true;
-			}
-			else if (mpt->mantable[curman - 1].AttitudeCode == RTCC_ATTITUDE_LAMBERT)
-			{
-				tupind = true;
-			}
-			//External DV
-			else if (mpt->mantable[curman - 1].AttitudeCode > 3 && mpt->mantable[curman - 1].AttitudeCode < 6)
-			{
-				mpt->mantable[curman - 1].Word67i[0] = 1;
-				tupind = true;
-			}
-			//IGM again??
-			else if (mpt->mantable[curman - 1].AttitudeCode >= 6)
-			{
-				tupind = true;
-			}
-			mpt->mantable[curman - 1].FrozenManeuverInd = false;
-			curman++;
+			// Yes
+			// Set current TLI indicator = original
+			mptman->Word78i[0] = mptman->Word78i[1];
+			goto RTCC_PMMFUD_4_2;
 		}
+		if (mptman->AttitudeCode == RTCC_ATTITUDE_LAMBERT)
+		{
+			// Lambert
+		RTCC_PMMFUD_4_2:
+			tupind = true;
+		}
+		else if (mptman->AttitudeCode > 3)
+		{
+			if (mptman->AttitudeCode < 6)
+			{
+				// External DV
+				mptman->Word67i[0] = 1;
+			}
+			tupind = true;
+		}
+		// Set freeze flag to show not frozen
+		mptman->FrozenManeuverInd = false;
+		// Have all required maneuvers been unfrozen?
+		if (i < mpt->ManeuverNum && mpt->mantable[i].FrozenManeuverInd)
+		{
+			// No
+			i++;
+			goto RTCC_PMMFUD_3_2;
+		}
+		// Is a trajectory update needed?
 		if (tupind)
 		{
 			PMSVCT(8, veh);
@@ -36705,6 +36945,12 @@ void RTCC::PMDRPT()
 	}
 
 	PZRPDT.plans = PZDKIT.NumSolutions;
+	PZRPDT.CSMSTAID = PZDKIT.CSMSTAID;
+	PZRPDT.CSM_GMTV = PZDKIT.CSM_GMTV;
+	PZRPDT.CSM_GETV = GETfromGMT(PZDKIT.CSM_GMTV);
+	PZRPDT.LMSTAID = PZDKIT.LMSTAID;
+	PZRPDT.LM_GMTV = PZDKIT.LM_GMTV;
+	PZRPDT.LM_GETV = GETfromGMT(PZDKIT.LM_GMTV);
 
 	for (int i = 0;i < PZDKIT.NumSolutions;i++)
 	{
@@ -41100,7 +41346,7 @@ bool RTCC::QMGEPH(int epoch, double gmtbase, double HOURS)
 {
 	MATRIX3 Rot_J_B, Rot_SG_ECL, R_LIB;
 	VECTOR3 R_EM, R_ES, V_EM;
-	double MJD, MoonPos[12], EarthPos[12];
+	double MJD;
 	CELBODY *cMoon, *cEarth;
 
 	cMoon = oapiGetCelbodyInterface(hMoon);
@@ -41116,16 +41362,18 @@ bool RTCC::QMGEPH(int epoch, double gmtbase, double HOURS)
 	{
 		MJD = MDGSUN.MJD + 0.5*(double)(i);
 
-		//Moon Ephemeris
-		cMoon->clbkEphemeris(MJD, EPHEM_TRUEPOS, MoonPos);
-		R_EM = _V(MoonPos[0], MoonPos[2], MoonPos[1]) / SystemParameters.MCCMCU;
-		V_EM = _V(MoonPos[3], MoonPos[5], MoonPos[4]) / SystemParameters.MCCMCU*3600.0;
+		// Moon Ephemeris
+		EphemProg::agcCelBody_LH(cMoon, MJD, EPHEM_TRUEPOS | EPHEM_TRUEVEL, &R_EM, &V_EM);
+
+		R_EM = _V(R_EM.x, R_EM.z, R_EM.y) / SystemParameters.MCCMCU;
+		V_EM = _V(V_EM.x, V_EM.z, V_EM.y) / SystemParameters.MCCMCU*3600.0;
 		R_EM = mul(Rot_J_B, R_EM);
 		V_EM = mul(Rot_J_B, V_EM);
 
-		//Sun Ephemeris
-		cEarth->clbkEphemeris(MJD, EPHEM_TRUEPOS | EPHEM_TRUEVEL, EarthPos);
-		R_ES = -OrbMech::Polar2Cartesian(EarthPos[2] * AU, EarthPos[1], EarthPos[0]) / SystemParameters.MCCMCU;
+		// Sun Ephemeris
+		EphemProg::agcCelBody_LH(cEarth, MJD, EPHEM_TRUEPOS, &R_ES, NULL);
+
+		R_ES = -_V(R_ES.x, R_ES.z, R_ES.y) / SystemParameters.MCCMCU;
 		R_ES = mul(Rot_J_B, R_ES);
 
 		//Libration matrix

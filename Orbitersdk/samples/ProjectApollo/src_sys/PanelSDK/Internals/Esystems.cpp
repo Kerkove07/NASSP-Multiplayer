@@ -553,8 +553,8 @@ void FCell::refresh(double dt)
 
 void FCell::Clogging(double dt)
 {
-	H2_clogging += (1 - H2_purity) * H2_flow * dt;
-	O2_clogging += (1 - O2_purity) * O2_flow * dt;
+	H2_clogging += (1 - H2_purity) * H2_flow;
+	O2_clogging += (1 - O2_purity) * O2_flow;
 
 	if (H2_clogging < 0)
 	{
@@ -1206,7 +1206,7 @@ void ACInverter::UpdateFlow(double dt)
 
 		if (PhaseA.Current() > 11) { overloaded = true; }
 		if (PhaseB.Current() > 11) { overloaded = true; }
-		if (PhaseB.Current() > 11) { overloaded = true; }
+		if (PhaseC.Current() > 11) { overloaded = true; }
 		if ((PhaseA.Current() + PhaseB.Current() + PhaseC.Current()) > 27.7) { overloaded = true; }
 
 		if (overloaded && last_overload_check) {

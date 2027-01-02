@@ -87,6 +87,9 @@
 #include "LMMalfunctionSimulation.h"
 #include "CueCardManager.h"
 
+#include <gcCoreAPI.h>
+
+
 enum LMRCSThrusters
 {
 	LMRCS_A1U = 0,
@@ -572,6 +575,7 @@ public:
 		SRF_DEDA_LIGHTSVC,
 		SRF_AOTFONT_VC,
 		SRF_ENGSTARTSTOP_VC,
+		SRF_LMVC2_TEXTURE,
 
 		//
 		// NSURF MUST BE THE LAST ENTRY HERE. PUT ANY NEW SURFACE IDS ABOVE THIS LINE
@@ -884,13 +888,11 @@ protected:
 
 	OBJHANDLE hSPACEEVA;
 
-#ifdef _OPENORBITER
+	gcCore* pCore;
+
+
 	void SetVCLighting(UINT meshidx, DWORD *matList, MatProp EmissionMode, double state, int cnt);
 	void SetVCLighting(UINT meshidx, int material, MatProp EmissionMode, double state, int cnt);
-#else
-	void SetVCLighting(UINT meshidx, DWORD *matList, int EmissionMode, double state, int cnt);
-	void SetVCLighting(UINT meshidx, int material, int EmissionMode, double state, int cnt);
-#endif
 
 	void InitFDAI(UINT mesh);
 
@@ -1769,6 +1771,7 @@ protected:
 #define LMVIEW_ECS		 9
 #define LMVIEW_ECS2		 10
 #define LMVIEW_RDVZWIN   11
+#define LMVIEW_OPTICS    12
 
 #define VIEWANGLE 30
 
@@ -1863,6 +1866,7 @@ protected:
 	UINT windowshadesidx;
 	UINT xpointershadesidx;
 	UINT hLMPointingArrowidx;
+	int hLMVCOpticsidx;
 	int LMvccuecardsarrowsidx;
 
 	DEVMESHHANDLE probes;
@@ -1952,6 +1956,10 @@ protected:
 	AnimState AOT_ReticleKnobState;
 	UINT AOT_ReticleKnobAnimRot;
 	AnimState AOT_ReticleKnobRotState;
+
+	UINT AOT_ShaftSelectorAnimRot;
+	AnimState AOT_ShaftSelectorRotState;
+
 
 	//
 	// Failures.
@@ -2321,6 +2329,7 @@ extern MESHHANDLE hLMDescentNoLeg;
 extern MESHHANDLE hLMAscent;
 extern MESHHANDLE hLMVC;
 extern MESHHANDLE hLMPointingArrow;
+extern MESHHANDLE hLMVCOptics;
 extern MESHHANDLE hLMCueCardsArrows;
 
 extern void LEMLoadMeshes();

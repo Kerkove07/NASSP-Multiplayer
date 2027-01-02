@@ -276,7 +276,7 @@ void TwoPositionSwitch::Init(int xp, int yp, int w, int h, SURFHANDLE surf, Soun
 void TwoPositionSwitch::InitSound(SoundLib *s) {
 
 	if (!Sclick.isValid())
-		s->LoadSound(Sclick, CLICK_SOUND);
+		s->LoadSound(Sclick, CLICK_SOUND, INTERNAL_ONLY);
 }
 
 bool TwoPositionSwitch::SwitchTo(int newState, bool dontspring) {
@@ -1060,7 +1060,7 @@ void PushSwitch::VesimSwitchTo(int newState) {
 void PushSwitch::InitSound(SoundLib *s) {
 
 	if (!Sclick.isValid())
-		s->LoadSound(Sclick, BUTTON_SOUND);
+		s->LoadSound(Sclick, BUTTON_SOUND, INTERNAL_ONLY);
 }
 
 //
@@ -1143,7 +1143,7 @@ double CircuitBrakerSwitch::Frequency()
 void CircuitBrakerSwitch::InitSound(SoundLib *s) {
 
 	if (!Sclick.isValid())
-		s->LoadSound(Sclick, CIRCUITBREAKER_SOUND);
+		s->LoadSound(Sclick, CIRCUITBREAKER_SOUND, INTERNAL_ONLY);
 }
 
 void CircuitBrakerSwitch::DrawPower(double watts)
@@ -2474,6 +2474,8 @@ ContinuousSwitch::ContinuousSwitch()
 	maxValue = 1.0;
 	slope = 1.0;
 	Wraparound = false;
+	LowerLimit = 0.0;
+	UpperLimit = 1.0;
 
 	grpIndex = NULL;
 	pswitchrot = NULL;
@@ -2539,6 +2541,16 @@ void ContinuousSwitch::Init(int xp, int yp, int w, int h, SURFHANDLE surf, SURFH
 void ContinuousSwitch::SetWraparound(bool _Wraparound)
 {
 	Wraparound = _Wraparound;
+}
+
+void ContinuousSwitch::SetLowerLimit(double val)
+{
+	LowerLimit = val;
+}
+
+void ContinuousSwitch::SetUpperLimit(double val)
+{
+	UpperLimit = val;
 }
 
 double ContinuousSwitch::GetValue()
@@ -2619,13 +2631,13 @@ void ContinuousSwitch::SetValue(double newAngle)
 	}
 	else
 	{
-		if (newAngle < 0.0)
+		if (newAngle < LowerLimit)
 		{
-			newAngle = 0.0;
+			newAngle = LowerLimit;
 		}
-		else if (newAngle > 1.0)
+		else if (newAngle > UpperLimit)
 		{
-			newAngle = 1.0;
+			newAngle = UpperLimit;
 		}
 	}
 
@@ -3161,7 +3173,7 @@ void RotationalSwitch::Init(int xp, int yp, int w, int h, SURFHANDLE surf, SURFH
 	switchRow = &row;
 
 	if (!sclick.isValid()) {
-		row.panelSwitches->soundlib->LoadSound(sclick, ROTARY_SOUND);
+		row.panelSwitches->soundlib->LoadSound(sclick, ROTARY_SOUND, INTERNAL_ONLY);
 	}
 
 	OurVessel = switchRow->panelSwitches->vessel;
@@ -3622,7 +3634,7 @@ void ThumbwheelSwitch::Init(int xp, int yp, int w, int h, SURFHANDLE surf, SURFH
 	switchRow = &row;
 
 	if (!sclick.isValid()) {
-		row.panelSwitches->soundlib->LoadSound(sclick, THUMBWHEEL_SOUND);
+		row.panelSwitches->soundlib->LoadSound(sclick, THUMBWHEEL_SOUND, INTERNAL_ONLY);
 	}
 
 	OurVessel = switchRow->panelSwitches->vessel;
@@ -5637,7 +5649,7 @@ void HandcontrollerSwitch::Init(int xp, int yp, int w, int h, SURFHANDLE surf, 	
 	switchRow = &row;
 
 	if (!sclick.isValid()) {
-		row.panelSwitches->soundlib->LoadSound(sclick, THUMBWHEEL_SOUND);
+		row.panelSwitches->soundlib->LoadSound(sclick, THUMBWHEEL_SOUND, INTERNAL_ONLY);
 	}
 }
 

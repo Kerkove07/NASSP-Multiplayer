@@ -60,6 +60,7 @@
 #include "tracer.h"
 #include "papi.h"
 #include "Mission.h"
+#include "Autosave.h"
 
 #include "connector.h"
 #include "nassputils.h"
@@ -480,7 +481,8 @@ LEM::LEM(OBJHANDLE hObj, int fmodel) : Payload (hObj, fmodel),
 	ComponentLights(Panelsdk),
 
 	Failures(this),
-	CueCards(vcidx, this, 25)
+	CueCards(vcidx, this, 25),
+	pCore(gcGetCoreInterface())
 {
 	dllhandle = g_Param.hDLL; // DS20060413 Save for later
 	InitLEMCalled = false;
@@ -651,6 +653,7 @@ void LEM::Init()
 	windowshadesidx = -1;
 	xpointershadesidx = -1;
 	hLMPointingArrowidx = -1;
+	hLMVCOpticsidx = -1;
 	LMvccuecardsarrowsidx = -1;
 
 	drogue = NULL;
@@ -890,9 +893,9 @@ int LEM::clbkConsumeDirectKey(char* kstate)
 	// Only override these keys if the user is holding no modifier keys, Alt only, or Ctrl + Alt.
 	if (GetAttitudeMode() == ATTITUDEMODE::ATTMODE_ROT && !(KEYMOD_CONTROL(kstate) && !KEYMOD_ALT(kstate)) && !KEYMOD_SHIFT(kstate)) {
 		// Possible deflection amounts are:
-		// No key modifiers: 11.5° (max proportional rate, but not hardover)
-		// Alt: 13° (full deflection, triggering hardover switches)
-		// Ctrl + Alt: 0.75° (triggering out-of-detent switches, but not commanding thrust)
+		// No key modifiers: 11.5ï¿½ (max proportional rate, but not hardover)
+		// Alt: 13ï¿½ (full deflection, triggering hardover switches)
+		// Ctrl + Alt: 0.75ï¿½ (triggering out-of-detent switches, but not commanding thrust)
 		double deflectionDegrees = KEYMOD_ALT(kstate) ? KEYMOD_CONTROL(kstate) ? 0.75 : 13.0 : 11.5;
 		double deflectionPercent = deflectionDegrees / 13.0;
 
@@ -1402,6 +1405,19 @@ void LEM::SetAnimations(double simdt) {
 	if (AOTReticleDetent.GetState() == 0) AOT_ReticleKnobState.action = AnimState::CLOSING;
 	else AOT_ReticleKnobState.action = AnimState::OPENING;
 	DoMeshAnimation(AOT_ReticleKnobState, AOT_ReticleKnobAnimTrans, 0.1, simdt);
+
+	// Optics Shift Selector Animation
+	double targetPos = optics.OpticsShaft * (1.0 / 6.0);
+	double diff = fmod(targetPos - AOT_ShaftSelectorRotState.pos + 1.5, 1.0) - 0.5;
+	if (abs(diff) > 0.001) {
+		double maxStep = simdt * 2.0;
+		double actualStep = (maxStep > abs(diff)) ? diff : (diff > 0 ? maxStep : -maxStep);
+		AOT_ShaftSelectorRotState.pos += actualStep;
+		AOT_ShaftSelectorRotState.pos = fmod(AOT_ShaftSelectorRotState.pos + 1.0, 1.0);
+	} else {
+		AOT_ShaftSelectorRotState.pos = targetPos;
+	}
+	SetAnimation(AOT_ShaftSelectorAnimRot, AOT_ShaftSelectorRotState.pos);
 }
 
 //
@@ -1554,6 +1570,9 @@ void LEM::clbkPreStep (double simt, double simdt, double mjd) {
 	}
 
 	if (spaceeva)UpdateSpaceEVA(); //if lmp eva active (vessel created), enables EVA Timestep
+
+	// Autosave (checks focus internally, reads config from file)
+	NASSPAutosave::Update(GetHandle(), GetName(), pMission->GetMissionName().c_str(), MissionTime);
 
 	// [MP]
 	// Check if mission timer sync is ready
@@ -2287,6 +2306,31 @@ void LEM::clbkVisualCreated(VISHANDLE vis, int refcount)
 	else {
 		HideMeshGroup(vcidx, VC_GRP_Panel12_16_DC_FEEDER_FAULT_2, false);			// Apollo 15 to 17
 	}
+
+	// Apply the yellow stripes to the ï¿½ENG ARMï¿½ switch on the Apollo 15 LM.
+	if (pMission->GetLMNumber() == 9)
+	{
+		SURFHANDLE LMVC = oapiGetTextureHandle(hLMVC, VC_TEX_LMVC_dds);
+		oapiBlt(LMVC, LMVC, 140*TexMul, 1020*TexMul, 0*TexMul, 882*TexMul, 59*TexMul, 105*TexMul);
+	}
+
+	// Apollo 11 RR Gyro Switch
+	// Hide AOT RR Gyro selector mesh for Apollo 11 and below
+	// TODO: While the mesh is hidden, the switch still exists and can theoretically be clicked if one clicks on it.
+	const int missionNr = pMission->GetLMNumber();
+	if (missionNr <= 5) {													// < Apollo 11
+		HideMeshGroup(vcidx, VC_GRP_AOT_RRGyro, true);
+		HideMeshGroup(vcidx, VC_GRP_SwitchHolder_RRGyro, true);
+		HideMeshGroup(vcidx, VC_GRP_Sw_RRGyro, true);
+	}
+	if (missionNr == 5) {													// Apollo 11
+		HideMeshGroup(vcidx, VC_GRP_Panel12_16_AOT_NonLM5, true);
+	}else {																	// ! Apollo 11, Hide the switch in Panel 16 for Other Missions
+		HideMeshGroup(vcidx, VC_GRP_Sw_P16_RRGyro_LM5, true);
+		HideMeshGroup(vcidx, VC_GRP_SwitchHolder_P16_LM5, true);
+		HideMeshGroup(vcidx, VC_GRP_SwitchGuardRRSwitch, true);
+	}
+	HideMeshGroup(vcidx, VC_GRP_Panel12_16_AOT_LM5, missionNr != 5);
 }
 
 void LEM::clbkVisualDestroyed(VISHANDLE vis, int refcount)

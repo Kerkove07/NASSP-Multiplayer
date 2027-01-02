@@ -64,10 +64,11 @@
 
 extern GDIParams g_Param;
 
+// This is moved in saturn.h for using it in also in saturnvc.cpp
 // CSM Optics base direction, as given in the Colossus code CSM_GEOMETRY.agc
 // All flown Colossus versions use these values
-#define OPTICS_BASE_COS  0.8431756920
-#define OPTICS_BASE_SIN  0.5376381241
+//#define OPTICS_BASE_COS  0.8431756920
+//#define OPTICS_BASE_SIN  0.5376381241
 
 void BaseInit() 
 
@@ -281,12 +282,24 @@ void Saturn::RedrawPanel_MFDButton(SURFHANDLE surf, int mfd, int side, int xoffs
 	oapiReleaseSketchpad (skp);
 }
 
+//
+// Release Custom Camera.
+//
+
+void Saturn::ReleaseCustomCamera()
+{
+	if (hOpticsCustomCam)
+	{
+		if (pCore) pCore->DeleteCustomCamera(hOpticsCustomCam);
+		hOpticsCustomCam = NULL;
+	}
+}
 
 //
 // Free all allocated surfaces.
 //
 
-void Saturn::ReleaseSurfaces ()
+void Saturn::ReleaseSurfaces()
 {
 	for (int i = 0; i < nsurf; i++) {
 		if (srf[i]) {
@@ -712,6 +725,7 @@ bool Saturn::clbkLoadPanel (int id) {
 	// Release all surfaces
 	//
 	ReleaseSurfaces();
+	ReleaseCustomCamera();
 
 	//
 	// Should we display a panel for unmanned flights?
@@ -3972,11 +3986,7 @@ void Saturn::PanelSwitchToggled(TwoPositionSwitch *s) {
 		else
 			*pump = SP_VALVE_NONE;
 
-	} else if (s == &SPSTestSwitch) {
-		SPSPropellant.SPSTestSwitchToggled();
-	}
-
-	else if (s == &SPSLineHTRSSwitch) {
+	} else if (s == &SPSLineHTRSSwitch) {
 
 	if (s->IsUp()) {
 		SPSFuelSumpTankHeaterA->SetPumpOn();
@@ -4058,7 +4068,7 @@ void Saturn::PanelIndicatorSwitchStateRequested(IndicatorSwitch *s) {
 	} else if (s == &FuelCellRadTempIndicator) {
 		FuelCellStatus fc;
 		GetFuelCellStatus(FuelCellIndicatorsSwitch.GetState() + 1, fc);
-		if (fc.CoolingTempF < -30.0 || stage > CSM_LEM_STAGE)	// indication if temperature below -30°F
+		if (fc.CoolingTempF < -30.0 || stage > CSM_LEM_STAGE)	// indication if temperature below -30ï¿½F
 			FuelCellRadTempIndicator.SetState(0);
 		else
 			FuelCellRadTempIndicator.SetState(1);
@@ -4670,11 +4680,6 @@ bool Saturn::clbkPanelRedrawEvent(int id, int event, SURFHANDLE surf)
 			if(errors.y > 41){ errors.y = 41; }else{ if(errors.y < -41){ errors.y = -41; }}
 			if(errors.z > 41){ errors.z = 41; }else{ if(errors.z < -41){ errors.z = -41; }}
 			fdaiLeft.PaintMe(euler_rates, errors, surf, srf[SRF_FDAI], srf[SRF_FDAIROLL], srf[SRF_FDAIOFFFLAG], srf[SRF_FDAINEEDLES], fdaiSmooth);
-
-// TODO by Jordan 
-//			oapiBlt(srfFDAICamTexture, surf, 0, 0, 0, 0, 186, 186);	// 533, 612
-//			oapiBlt(srfFDAICamTexture, surf, 0, 0, 563, 642, 186, 186);
-			
 		}
 		return true;
 
@@ -5741,11 +5746,12 @@ void Saturn::InitSwitches() {
 
 	RightIntegralRotarySwitch.Register(PSH, "RightIntegralRotarySwitch", 0.0, 0.0, 10.0, &MPToPanelConnector);
 	RightIntegralRotarySwitch.SetRotationRange(300.0*RAD);
-	RightIntegralRotarySwitch.SetOffset(-160.0*RAD);
+	RightIntegralRotarySwitch.SetOffset(-150.0*RAD);
+	RightIntegralRotarySwitch.SetLowerLimit(10.0 / 300.0); //Used for mechanical stop
 
 	RightFloodRotarySwitch.Register(PSH, "RightFloodRotarySwitch", 0.0, 0.0, 10.0, &MPToPanelConnector);
 	RightFloodRotarySwitch.SetRotationRange(300.0*RAD);
-	RightFloodRotarySwitch.SetOffset(-160.0*RAD);
+	RightFloodRotarySwitch.SetOffset(-150.0*RAD);
 
 	HighGainAntennaPitchPositionSwitch.Register(PSH, "HighGainAntennaPitchPositionSwitch", 6.0, 0.0, 12.0, &MPToPanelConnector); //For now retain the 0-12 scaling of the bitmaps for checklist backwards compatibility
 	HighGainAntennaPitchPositionSwitch.SetRotationRange(PI);
@@ -5836,16 +5842,18 @@ void Saturn::InitSwitches() {
 	DockingProbeBIndicator.Register(PSH, "DockingProbeBIndicator", false);
 
 	NumericRotarySwitch.Register(PSH, "NumericRotarySwitch", 4.0, 0.0, 10.0, &MPToPanelConnector);
-	NumericRotarySwitch.SetRotationRange(300.0*RAD);
-	NumericRotarySwitch.SetOffset(-150.0*RAD);
+	NumericRotarySwitch.SetRotationRange(320.0*RAD);
+	NumericRotarySwitch.SetOffset(-160.0*RAD);
+	NumericRotarySwitch.SetLowerLimit(10.0 / 320.0); //Used for mechanical stop
 
 	FloodRotarySwitch.Register(PSH, "FloodRotarySwitch", 10.0, 0.0, 10.0, &MPToPanelConnector);
-	FloodRotarySwitch.SetRotationRange(300.0*RAD);
-	FloodRotarySwitch.SetOffset(-150.0*RAD);
+	FloodRotarySwitch.SetRotationRange(320.0*RAD);
+	FloodRotarySwitch.SetOffset(-160.0*RAD);
 
 	IntegralRotarySwitch.Register(PSH, "IntegralRotarySwitch", 4.0, 0.0, 10.0, &MPToPanelConnector);
-	IntegralRotarySwitch.SetRotationRange(300.0*RAD);
-	IntegralRotarySwitch.SetOffset(-150.0*RAD);
+	IntegralRotarySwitch.SetRotationRange(320.0*RAD);
+	IntegralRotarySwitch.SetOffset(-160.0*RAD);
+	IntegralRotarySwitch.SetLowerLimit(10.0 / 320.0); //Used for mechanical stop
 
 	FDAIPowerRotarySwitch.AddPosition(0, 355);
 	FDAIPowerRotarySwitch.AddPosition(1,  25);
@@ -5926,6 +5934,7 @@ void Saturn::InitSwitches() {
 	Panel100NumericRotarySwitch.Register(PSH, "Panel100NumericRotarySwitch", 4.0, 0.0, 10.0, &MPToPanelConnector);
 	Panel100NumericRotarySwitch.SetRotationRange(320.0*RAD);
 	Panel100NumericRotarySwitch.SetOffset(-160.0*RAD);
+	Panel100NumericRotarySwitch.SetLowerLimit(10.0 / 320.0); //Used for mechanical stop
 
 	Panel100FloodRotarySwitch.Register(PSH, "Panel100FloodRotarySwitch", 0.0, 0.0, 10.0, &MPToPanelConnector);
 	Panel100FloodRotarySwitch.SetRotationRange(320.0*RAD);
@@ -5934,6 +5943,7 @@ void Saturn::InitSwitches() {
 	Panel100IntegralRotarySwitch.Register(PSH, "Panel100IntegralRotarySwitch", 4.0, 0.0, 10.0, &MPToPanelConnector);
 	Panel100IntegralRotarySwitch.SetRotationRange(320.0*RAD);
 	Panel100IntegralRotarySwitch.SetOffset(-160.0*RAD);
+	Panel100IntegralRotarySwitch.SetLowerLimit(10.0 / 320.0); //Used for mechanical stop
 
 	OxygenSurgeTankValveRotary.AddPosition(0,  330);
 	OxygenSurgeTankValveRotary.AddPosition(1,    0);
@@ -6231,7 +6241,7 @@ void Saturn::InitSwitches() {
 	StabContSystemAc1CircuitBraker.Register(PSH, "StabContSystemAc1CircuitBraker", 1);
 	StabContSystemAc2CircuitBraker.Register(PSH, "StabContSystemAc2CircuitBraker", 1);
 
-	ECATVCAc2CircuitBraker.Register(PSH, "StabContSystemTVCAc1CircuitBraker", 1);
+	ECATVCAc2CircuitBraker.Register(PSH, "ECATVCAc2CircuitBraker", 1);
 	DirectUllMnACircuitBraker.Register(PSH, "DirectUllMnACircuitBraker", 1);
 	DirectUllMnBCircuitBraker.Register(PSH, "DirectUllMnBCircuitBraker", 1);
 	ContrDirectMnA1CircuitBraker.Register(PSH, "ContrDirectMnA1CircuitBraker", 1);
