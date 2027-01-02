@@ -41,7 +41,7 @@
 #include "MPconnector.h"
 #include "MPDskyConnector.h"
 
-#include "Packet_generated.h"
+#include "fbs/Packet_generated.h"
 
 #include <map>
 
